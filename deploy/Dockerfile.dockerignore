@@ -21,3 +21,4 @@ deploy
 !deploy/history.mjs
 !deploy/call.mjs
 !deploy/trace.mjs
+!deploy/actions.mjs
