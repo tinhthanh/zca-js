@@ -40,7 +40,9 @@ import {
     answerFriendRequest,
     befriend,
     editUserReminder,
+    friendView,
     listFriendRequests,
+    listFriends,
     listUserReminders,
     markSeen,
     reminderOptions,
@@ -82,6 +84,8 @@ import {
     restoreRecent,
     isOwnReminderEcho,
     rememberReminderAct,
+    cachedFriends,
+    FRIENDS_CACHE_MS,
 } from "../gateway.mjs";
 
 function tempDir() {
@@ -1719,4 +1723,43 @@ test("isOwnReminderEcho: bỏ thông báo nhắc hẹn của chính tài khoản
     assert.equal(isOwnReminderEcho("acc", sys(), "Bạn vừa kết bạn với Lan", now), false);
     assert.equal(isOwnReminderEcho("acc", { ...sys(), data: { msgType: "chat.photo" } }, "nhắc hẹn", now), false);
     assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}), "🎴", now + 3 * 60 * 1000), false);
+});
+
+test("listFriends: bỏ tài khoản không còn dùng và người đã chặn, theo tên; friendView gọn", async () => {
+    const raw = [
+        { userId: "3", displayName: "Bình", avatar: "b", phoneNumber: "84901", isValid: 1, isBlocked: 0 },
+        { userId: "1", zaloName: "An", isValid: 1 },
+        { userId: "2", displayName: "Đã khoá", isValid: 0 },
+        { userId: "4", displayName: "Chặn", isValid: 1, isBlocked: 1 },
+        { displayName: "Không uid" },
+    ];
+    const res = await listFriends(fakeApi({ getAllFriends: raw }));
+    assert.deepEqual(res, {
+        status: 200,
+        body: {
+            friends: [
+                { uid: "1", name: "An", avatar: "", phone: "" },
+                { uid: "3", name: "Bình", avatar: "b", phone: "84901" },
+            ],
+        },
+    });
+    assert.deepEqual(friendView({ userId: 9 }), { uid: "9", name: "", avatar: "", phone: "" });
+    assert.deepEqual(await listFriends(fakeApi({ getAllFriends: new ZaloApiError("x", 500) })), {
+        status: 502,
+        body: { code: 500, error: "x" },
+    });
+});
+
+test("cachedFriends: dùng lại trong 5 phút, refresh hay hết hạn thì gọi lại", async () => {
+    const api = fakeApi({ getAllFriends: [{ userId: "1", displayName: "An", isValid: 1 }] });
+    const t0 = 1_000_000;
+    const first = await cachedFriends(api, { account: "acc-cache" }, t0);
+    assert.equal(first.body.friends.length, 1);
+    assert.equal(first.body.cached_at, t0);
+    await cachedFriends(api, { account: "acc-cache" }, t0 + 1000);
+    assert.equal(api.calls.length, 1);
+    await cachedFriends(api, { account: "acc-cache", refresh: true }, t0 + 2000);
+    assert.equal(api.calls.length, 2);
+    await cachedFriends(api, { account: "acc-cache" }, t0 + 2000 + FRIENDS_CACHE_MS + 1);
+    assert.equal(api.calls.length, 3);
 });

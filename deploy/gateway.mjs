@@ -33,6 +33,7 @@ import {
     befriend,
     editUserReminder,
     listFriendRequests,
+    listFriends,
     listUserReminders,
     markSeen,
     reminderOptions,
@@ -102,6 +103,19 @@ const lastInbound = new RecentMessages(2048);
 // nhắc hẹn Zalo gửi lại cho chính tài khoản (thẻ, "… đổi thời gian / xóa nhắc hẹn") là trùng, bỏ qua.
 const botReminderActs = new RecentMessages(512);
 const REMINDER_ECHO_MS = 2 * 60 * 1000;
+// account -> {at, body}: danh sách bạn bè (/friends) cho bảng "Gọi mới"; getAllFriends nặng, không gọi mỗi lần mở.
+const friendsCache = new Map();
+export const FRIENDS_CACHE_MS = 5 * 60 * 1000;
+
+/** /friends {refresh?}: danh sách bạn bè, dùng lại kết quả trong FRIENDS_CACHE_MS trừ khi refresh. */
+export async function cachedFriends(api, payload, now = Date.now()) {
+    const hit = friendsCache.get(payload.account);
+    if (hit && !payload.refresh && now - hit.at < FRIENDS_CACHE_MS)
+        return { status: 200, body: { ...hit.body, cached_at: hit.at } };
+    const res = await listFriends(api);
+    if (res.status === 200) friendsCache.set(payload.account, { at: now, body: res.body });
+    return res.status === 200 ? { status: 200, body: { ...res.body, cached_at: now } } : res;
+}
 
 export function rememberReminderAct(payload) {
     botReminderActs.remember([`${payload.account}:${payload.thread_id}`], Date.now() + REMINDER_ECHO_MS);
@@ -160,6 +174,7 @@ export function forgetAccount(account, file = RECENT_FILE) {
     }
     for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound, botReminderActs])
         store.forget(prefix);
+    friendsCache.delete(account);
     pendingEchoes = pendingEchoes.filter((p) => p.account !== account);
     if (recent.forget(prefix) > 0) {
         recentDirty = true;
@@ -1214,6 +1229,7 @@ export const ACTION_ROUTES = {
         markSeen(api, lastInbound.get(`${p.account}:${p.thread_id}`), !!p.is_group),
     ),
     "/typing": actionHandler("Báo đang soạn", sendTyping),
+    "/friends": actionHandler("Xem danh sách bạn bè", (api, p) => cachedFriends(api, p)),
     "/card": actionHandler("Gửi danh thiếp", (api, p) => sendContactCard(api, p, normalizePhone), rememberSent),
     "/link": actionHandler("Gửi link", sendLinkPreview, rememberSent),
 };
