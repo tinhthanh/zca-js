@@ -98,6 +98,25 @@ const sentEchoes = new RecentMessages(2048);
 const botRecalled = new RecentMessages(512); // `${account}:${msgId|cliMsgId}` bot đã thu hồi
 // `${account}:${threadId}` -> dữ liệu tin cuối của khách: báo "đã xem" (sendSeenEvent) cần nguyên tin.
 const lastInbound = new RecentMessages(2048);
+// `${account}:${threadId}` -> hạn (ms) sau khi bot vừa tạo / sửa / xoá nhắc hẹn: gateway đã ghi dòng "📅 …" nên thông báo
+// nhắc hẹn Zalo gửi lại cho chính tài khoản (thẻ, "… đổi thời gian / xóa nhắc hẹn") là trùng, bỏ qua.
+const botReminderActs = new RecentMessages(512);
+const REMINDER_ECHO_MS = 2 * 60 * 1000;
+
+export function rememberReminderAct(payload) {
+    botReminderActs.remember([`${payload.account}:${payload.thread_id}`], Date.now() + REMINDER_ECHO_MS);
+}
+
+/**
+ * Thông báo nhắc hẹn của chính tài khoản ngay sau khi bot vừa thao tác nhắc hẹn trong thread đó (gateway đã ghi lại).
+ * Thông báo của khách (không isSelf) vẫn thành ghi chú như cũ.
+ */
+export function isOwnReminderEcho(account, message, notice, now = Date.now()) {
+    if (!message.isSelf) return false;
+    const until = botReminderActs.get(`${account}:${message.threadId}`);
+    if (!until || until < now) return false;
+    return message.data?.msgType === "chat.ecard" || /nhắc hẹn|reminder/i.test(notice || "");
+}
 let pendingEchoes = []; // tin bot đang gửi, chờ listener báo lại (isSelf)
 
 export const gatewayEnabled = () => Boolean(GATEWAY_URL);
@@ -137,7 +156,8 @@ export function forgetAccount(account, file = RECENT_FILE) {
     for (const map of [profiles, groupSettings, lastTyping]) {
         for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
     }
-    for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound]) store.forget(prefix);
+    for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound, botReminderActs])
+        store.forget(prefix);
     pendingEchoes = pendingEchoes.filter((p) => p.account !== account);
     if (recent.forget(prefix) > 0) {
         recentDirty = true;
@@ -413,6 +433,7 @@ export async function forwardMessage(account, api, message) {
     const isGroup = message.type === ThreadType.Group;
     if (isRedundantNotice(message)) return;
     const notice = systemNoticeText(message);
+    if (notice && isOwnReminderEcho(account, message, notice)) return;
     if (notice) {
         // Thông báo hệ thống (kết bạn...) không phải tin khách: ghi chú.
         await postEvent(account, message.threadId, isGroup, "system", "", notice, message.data?.msgId);
@@ -1139,6 +1160,7 @@ async function handleReminder(req, res) {
     const api = apis.get(payload.account);
     if (!api) return replyJSON(res, 404, { code: null, error: UNKNOWN_ACCOUNT });
     const { status, body } = await createUserReminder(api, payload);
+    if (status === 200) rememberReminderAct(payload);
     const code = body.code != null ? `, mã ${body.code}` : "";
     log(
         payload.account,
@@ -1184,8 +1206,8 @@ export const ACTION_ROUTES = {
     "/friend/reject": actionHandler("Từ chối lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "reject")),
     "/friend/undo": actionHandler("Thu hồi lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "undo")),
     "/reminder/list": actionHandler("Xem nhắc hẹn", listUserReminders),
-    "/reminder/edit": actionHandler("Sửa nhắc hẹn", editUserReminder),
-    "/reminder/remove": actionHandler("Xoá nhắc hẹn", removeUserReminder),
+    "/reminder/edit": actionHandler("Sửa nhắc hẹn", editUserReminder, rememberReminderAct),
+    "/reminder/remove": actionHandler("Xoá nhắc hẹn", removeUserReminder, rememberReminderAct),
     "/seen": actionHandler("Báo đã xem", (api, p) =>
         markSeen(api, lastInbound.get(`${p.account}:${p.thread_id}`), !!p.is_group),
     ),
