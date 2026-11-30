@@ -1650,3 +1650,22 @@ test("sendTyping, sendContactCard, sendLinkPreview", async () => {
         assert.equal((await sendLinkPreview(fakeApi(), { thread_id: "111222333", url })).status, 400, url);
     }
 });
+
+test("Dockerfile chép mọi module bot.mjs import (thiếu thì bot chết lúc chạy: ERR_MODULE_NOT_FOUND)", () => {
+    const dir = path.resolve(import.meta.dirname, "..");
+    const seen = new Set();
+    const walk = (file) => {
+        if (seen.has(file)) return;
+        seen.add(file);
+        const src = fs.readFileSync(path.join(dir, file), "utf8");
+        for (const m of src.matchAll(/from\s+["']\.\/([\w-]+\.mjs)["']/g)) walk(m[1]);
+    };
+    walk("bot.mjs");
+    const dockerfile = fs.readFileSync(path.join(dir, "Dockerfile"), "utf8");
+    const ignore = fs.readFileSync(path.join(dir, "Dockerfile.dockerignore"), "utf8").split("\n");
+    for (const file of seen) {
+        assert.ok(dockerfile.includes(`deploy/${file}`), `Dockerfile không COPY deploy/${file}`);
+        assert.ok(ignore.includes(`!deploy/${file}`), `Dockerfile.dockerignore không cho deploy/${file}`);
+    }
+    assert.ok(seen.has("actions.mjs"));
+});
