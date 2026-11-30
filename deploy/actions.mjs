@@ -301,3 +301,30 @@ export async function sendLinkPreview(api, payload) {
         return zaloFailure(error);
     }
 }
+
+/** Bạn bè dạng gọn cho gateway: uid, tên (tên gợi nhớ trước), ảnh, số (Zalo chỉ trả khi người đó cho xem). */
+export function friendView(u) {
+    return {
+        uid: String(u?.userId ?? ""),
+        name: u?.displayName || u?.zaloName || "",
+        avatar: u?.avatar || "",
+        phone: u?.phoneNumber ? String(u.phoneNumber) : "",
+    };
+}
+
+/**
+ * Mọi bạn bè của tài khoản (getAllFriends, một trang tới 20.000 người), theo tên. Bỏ tài khoản không còn dùng
+ * (`isValid` 0) và người đã chặn (`isBlocked`).
+ */
+export async function listFriends(api) {
+    try {
+        const list = await api.getAllFriends();
+        const friends = (Array.isArray(list) ? list : [])
+            .filter((u) => u?.userId && u.isValid !== 0 && !u.isBlocked)
+            .map(friendView)
+            .sort((a, b) => a.name.localeCompare(b.name, "vi"));
+        return { status: 200, body: { friends } };
+    } catch (error) {
+        return zaloFailure(error);
+    }
+}
