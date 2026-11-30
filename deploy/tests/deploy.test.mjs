@@ -80,6 +80,8 @@ import {
     splitVoices,
     forgetAccount,
     restoreRecent,
+    isOwnReminderEcho,
+    rememberReminderAct,
 } from "../gateway.mjs";
 
 function tempDir() {
@@ -1276,7 +1278,7 @@ test("requestFriend: theo getFriendRequestStatus (bạn, đã mời, khách mờ
     const friend = fakeFriendApi({ user: zaloUser, state: { is_friend: 1, is_requested: 0, is_requesting: 0 } });
     assert.deepEqual(await requestFriend(friend, { phone: "0901234567" }), {
         status: 200,
-        body: { status: "friend", ...zaloInfo },
+        body: { status: "friend", action: "none", ...zaloInfo },
     });
     assert.ok(!friend.calls.some(([name]) => name === "send"));
 
@@ -1302,15 +1304,18 @@ test("requestFriend: gửi lời mời và ánh xạ mã 225, 222, 215, mã khá
     const api = fakeFriendApi({ user: zaloUser });
     assert.deepEqual(await requestFriend(api, { phone: "+84901234567", message: "Chào bạn" }), {
         status: 200,
-        body: { status: "sent", ...zaloInfo },
+        body: { status: "sent", action: "sent", ...zaloInfo },
     });
     assert.deepEqual(api.calls.at(-1), ["send", "Chào bạn", "111222333"]);
 
-    for (const code of [225, 222]) {
+    for (const [code, action] of [
+        [225, "none"],
+        [222, "accepted"],
+    ]) {
         const res = await requestFriend(fakeFriendApi({ user: zaloUser, send: new ZaloApiError("x", code) }), {
             phone: "0901234567",
         });
-        assert.deepEqual(res, { status: 200, body: { status: "friend", ...zaloInfo } });
+        assert.deepEqual(res, { status: 200, body: { status: "friend", action, ...zaloInfo } });
     }
     const blocked = await requestFriend(fakeFriendApi({ user: zaloUser, send: new ZaloApiError("chặn", 215) }), {
         phone: "0901234567",
@@ -1453,7 +1458,7 @@ test("befriend / requestFriendByUid: theo trạng thái, không tra số; uid sa
     let api = state({ is_friend: 1 });
     assert.deepEqual(await requestFriendByUid(api, { uid: "111222333" }), {
         status: 200,
-        body: { status: "friend", uid: "111222333" },
+        body: { status: "friend", action: "none", uid: "111222333" },
     });
     assert.ok(!api.calls.some(([n]) => n === "sendFriendRequest" || n === "findUser"));
     api = state({ is_requested: 1 });
@@ -1619,12 +1624,21 @@ test("sendTyping, sendContactCard, sendLinkPreview", async () => {
     assert.equal((await sendTyping(fakeApi(), { thread_id: "" })).status, 400);
 
     const normalize = (p) => (p === "0901234567" ? "84901234567" : null);
-    api = fakeApi({ sendCard: { msgId: 77 } });
+    // Theo uid: tra tên bằng getUserInfo (để gateway ghi tên, không ghi uid); tra lỗi thì tên trống.
+    api = fakeApi({
+        sendCard: { msgId: 77 },
+        getUserInfo: { changed_profiles: { "5556667_0": { displayName: "BS Minh" } } },
+    });
     assert.deepEqual(await sendContactCard(api, { thread_id: "111222333", user_id: "5556667" }, normalize), {
         status: 200,
-        body: { message_id: "77", uid: "5556667", name: "" },
+        body: { message_id: "77", uid: "5556667", name: "BS Minh" },
     });
-    assert.deepEqual(api.calls[0], ["sendCard", { userId: "5556667" }, "111222333", ThreadType.User]);
+    assert.deepEqual(
+        api.calls.find(([n]) => n === "sendCard"),
+        ["sendCard", { userId: "5556667" }, "111222333", ThreadType.User],
+    );
+    api = fakeApi({ sendCard: { msgId: 79 }, getUserInfo: new Error("timeout") });
+    assert.equal((await sendContactCard(api, { thread_id: "111222333", user_id: "5556667" }, normalize)).body.name, "");
     api = fakeApi({ findUser: { uid: 888999, display_name: "BS Lan" }, sendCard: { msgId: 78 } });
     const byPhone = await sendContactCard(api, { thread_id: "111222333", phone: "0901234567" }, normalize);
     assert.equal(byPhone.body.uid, "888999");
@@ -1668,4 +1682,36 @@ test("Dockerfile chép mọi module bot.mjs import (thiếu thì bot chết lúc
         assert.ok(ignore.includes(`!deploy/${file}`), `Dockerfile.dockerignore không cho deploy/${file}`);
     }
     assert.ok(seen.has("actions.mjs"));
+});
+
+test("befriend: action cho biết lần gọi đã làm gì (sent / accepted / none)", async () => {
+    const cases = [
+        [{ is_friend: 1 }, "friend", "none"],
+        [{ is_requested: 1 }, "sent", "none"],
+        [{ is_requesting: 1 }, "friend", "accepted"],
+        [{}, "sent", "sent"],
+    ];
+    for (const [state, status, action] of cases) {
+        const res = await befriend(fakeApi({ getFriendRequestStatus: state }), "1234567");
+        assert.deepEqual([res.body.status, res.body.action], [status, action], JSON.stringify(state));
+    }
+});
+
+test("isOwnReminderEcho: bỏ thông báo nhắc hẹn của chính tài khoản ngay sau khi bot vừa thao tác", () => {
+    const own = (msgType, content, threadId = "555666777") => ({ isSelf: true, threadId, data: { msgType, content } });
+    const now = Date.now();
+    // Chưa thao tác gì trong thread: giữ.
+    assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}), "🎴 🐾 Tiêm", now), false);
+    rememberReminderAct({ account: "acc", thread_id: "555666777" });
+    assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}), "🎴 🐾 Tiêm", now), true);
+    assert.equal(
+        isOwnReminderEcho("acc", own("webchat", {}), "Nguyễn Văn A đổi thời gian nhắc hẹn Tiêm thành 09:30.", now),
+        true,
+    );
+    // Thông báo khác, thread khác, tài khoản khác, của khách, hay đã quá hạn: giữ.
+    assert.equal(isOwnReminderEcho("acc", own("webchat", {}), "Bạn vừa kết bạn với Lan", now), false);
+    assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}, "999888777"), "🎴", now), false);
+    assert.equal(isOwnReminderEcho("other", own("chat.ecard", {}), "🎴", now), false);
+    assert.equal(isOwnReminderEcho("acc", { ...own("chat.ecard", {}), isSelf: false }, "🎴", now), false);
+    assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}), "🎴", now + 3 * 60 * 1000), false);
 });

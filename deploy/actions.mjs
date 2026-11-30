@@ -23,24 +23,27 @@ function uidOf(value) {
 
 /**
  * Kết bạn với `uid` (đã biết, vd. khách của một hội thoại): đã là bạn -> friend; đã mời -> sent; khách đã mời mình
- * -> đồng ý luôn -> friend; chưa có gì -> gửi lời mời -> sent. `info` gộp vào body (uid, tên... khi tra từ số).
+ * -> đồng ý luôn -> friend; chưa có gì -> gửi lời mời -> sent. `action` cho biết lần gọi này đã làm gì: `sent` (vừa
+ * gửi lời mời), `accepted` (vừa đồng ý lời mời của khách), `none` (đã là bạn hay đã mời từ trước: không đổi gì).
+ * `info` gộp vào body (uid, tên... khi tra từ số).
  */
 export async function befriend(api, uid, message = "", info = { uid }) {
-    const ok = (status) => ({ status: 200, body: { status, ...info } });
+    const ok = (status, action) => ({ status: 200, body: { status, action, ...info } });
     try {
         const state = await api.getFriendRequestStatus(uid);
-        if (state?.is_friend) return ok("friend");
-        if (state?.is_requested) return ok("sent");
+        if (state?.is_friend) return ok("friend", "none");
+        if (state?.is_requested) return ok("sent", "none");
         if (state?.is_requesting) {
             await api.acceptFriendRequest(uid);
-            return ok("friend");
+            return ok("friend", "accepted");
         }
         await api.sendFriendRequest(message, uid);
-        return ok("sent");
+        return ok("sent", "sent");
     } catch (error) {
         const code = error instanceof ZaloApiError ? error.code : null;
         // 225: đã là bạn; 222: khách đã mời mình, Zalo coi lời mời là chấp nhận.
-        if (code === 225 || code === 222) return ok("friend");
+        if (code === 225) return ok("friend", "none");
+        if (code === 222) return ok("friend", "accepted");
         if (code === 215) {
             return { status: 403, body: { status: "blocked", code: 215, error: "Khách đã chặn tài khoản Zalo này." } };
         }
@@ -241,7 +244,16 @@ export async function sendContactCard(api, payload, normalizePhone) {
     let userId = uidOf(payload?.user_id);
     let name = "";
     let phone = "";
-    if (!userId) {
+    if (userId) {
+        // Tên để gateway ghi lại "👤 Danh thiếp Zalo: <tên>"; không tra được thì để trống (gateway ghi uid).
+        try {
+            const changed = (await api.getUserInfo(userId))?.changed_profiles || {};
+            const user = changed[userId] || changed[`${userId}_0`];
+            name = user?.displayName || user?.zaloName || "";
+        } catch {
+            name = "";
+        }
+    } else {
         phone = normalizePhone(payload?.phone) || "";
         if (!phone) return bad("Nhập số điện thoại Zalo cần gửi danh thiếp.");
         try {
