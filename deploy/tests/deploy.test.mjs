@@ -36,6 +36,21 @@ import {
     SESSION_EXPIRED_MESSAGE,
     sessionExpired,
 } from "../accounts.mjs";
+import {
+    answerFriendRequest,
+    befriend,
+    editUserReminder,
+    listFriendRequests,
+    listUserReminders,
+    markSeen,
+    reminderOptions,
+    removeUserReminder,
+    requestFriendByUid,
+    seenParams,
+    sendContactCard,
+    sendLinkPreview,
+    sendTyping,
+} from "../actions.mjs";
 import { CatchUp, isRecall, recallOf } from "../catchup.mjs";
 import { CALL_PATHS, createCallAccounts, ensureVoicecallApi, forwardVoip, validateSignal } from "../call.mjs";
 import { DEFAULT_WATCHDOG_STALE_MS, watchdogStaleMs, watchSocket } from "../watchdog.mjs";
@@ -1368,12 +1383,15 @@ test("createUserReminder: nhắc hẹn 1-1, kiểm tra đầu vào, giữ mã l�
     const payload = { thread_id: "111222333", title: "Lịch tái khám", start_time: 1_764_000_000_000 };
     assert.deepEqual(await createUserReminder(api, payload), { status: 200, body: { reminder_id: "R1" } });
     assert.deepEqual(calls[0], [
-        { title: "Lịch tái khám", startTime: 1_764_000_000_000 },
+        { title: "Lịch tái khám", startTime: 1_764_000_000_000, repeat: 0 },
         "111222333",
         ThreadType.User,
     ]);
-    await createUserReminder(api, { ...payload, emoji: "🐶" });
+    await createUserReminder(api, { ...payload, emoji: "🐶", repeat: 2 });
     assert.equal(calls[1][0].emoji, "🐶");
+    assert.equal(calls[1][0].repeat, 2);
+    assert.equal((await createUserReminder(api, { ...payload, repeat: 4 })).status, 400);
+    assert.equal((await createUserReminder(api, { ...payload, repeat: "1" })).status, 400);
 
     assert.equal((await createUserReminder(api, { ...payload, thread_id: "abc" })).status, 400);
     assert.equal((await createUserReminder(api, { ...payload, title: " " })).status, 400);
@@ -1409,4 +1427,226 @@ test("sendFailure: Zalo refusal keeps Zalo's Vietnamese reason and code (422); o
     assert.equal(temp.status, 502);
     assert.equal(temp.body.error, "Không gửi được qua Zalo: socket hang up.");
     assert.equal(sendFailure(new ZaloApiError("", 7)).body.error, "Zalo từ chối: không rõ lý do (mã 7).");
+});
+
+/** api giả ghi lại mọi lời gọi: `impl[name]` (hàm, giá trị hay Error) quyết định kết quả. */
+function fakeApi(impl = {}) {
+    const calls = [];
+    return new Proxy(
+        { calls },
+        {
+            get(target, name) {
+                if (name in target) return target[name];
+                return async (...args) => {
+                    calls.push([name, ...args]);
+                    const v = impl[name];
+                    if (v instanceof Error) throw v;
+                    return typeof v === "function" ? v(...args) : v;
+                };
+            },
+        },
+    );
+}
+
+test("befriend / requestFriendByUid: theo trạng thái, không tra số; uid sai là 400", async () => {
+    const state = (s) => fakeApi({ getFriendRequestStatus: s });
+    let api = state({ is_friend: 1 });
+    assert.deepEqual(await requestFriendByUid(api, { uid: "111222333" }), {
+        status: 200,
+        body: { status: "friend", uid: "111222333" },
+    });
+    assert.ok(!api.calls.some(([n]) => n === "sendFriendRequest" || n === "findUser"));
+    api = state({ is_requested: 1 });
+    assert.equal((await requestFriendByUid(api, { uid: "111222333" })).body.status, "sent");
+    api = state({ is_requesting: 1 });
+    assert.equal((await requestFriendByUid(api, { uid: "111222333" })).body.status, "friend");
+    assert.ok(api.calls.some(([n, uid]) => n === "acceptFriendRequest" && uid === "111222333"));
+    api = state({});
+    assert.equal((await requestFriendByUid(api, { uid: "111222333", message: "Chào bạn" })).body.status, "sent");
+    assert.deepEqual(
+        api.calls.find(([n]) => n === "sendFriendRequest"),
+        ["sendFriendRequest", "Chào bạn", "111222333"],
+    );
+    const blocked = await befriend(
+        fakeApi({ getFriendRequestStatus: {}, sendFriendRequest: new ZaloApiError("x", 215) }),
+        "1234567",
+    );
+    assert.equal(blocked.status, 403);
+    for (const uid of [undefined, "abc", "12"]) {
+        api = fakeApi();
+        assert.equal((await requestFriendByUid(api, { uid })).status, 400);
+        assert.equal(api.calls.length, 0);
+    }
+});
+
+test("listFriendRequests: chỉ lời mời nhận được (recommType 2) và đã gửi, mới nhất trước; mã 112 là danh sách trống", async () => {
+    const recomm = {
+        recommItems: [
+            {
+                dataInfo: {
+                    userId: "1001",
+                    displayName: "An",
+                    avatar: "a",
+                    recommType: 2,
+                    recommTime: 10,
+                    recommInfo: { message: "Hi" },
+                },
+            },
+            { dataInfo: { userId: "1002", zaloName: "Gợi ý", recommType: 1, recommTime: 99 } },
+            { dataInfo: { userId: "1003", displayName: "Bình", recommType: 2, recommTime: 20 } },
+        ],
+    };
+    const sent = {
+        2001: { userId: "2001", displayName: "Chi", avatar: "c", fReqInfo: { message: "Kết bạn nhé", time: 5 } },
+    };
+    let res = await listFriendRequests(fakeApi({ getFriendRecommendations: recomm, getSentFriendRequest: sent }));
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+        res.body.received.map((r) => [r.uid, r.name]),
+        [
+            ["1003", "Bình"],
+            ["1001", "An"],
+        ],
+    );
+    assert.equal(res.body.received[1].message, "Hi");
+    assert.deepEqual(res.body.sent, [{ uid: "2001", name: "Chi", avatar: "c", message: "Kết bạn nhé", time: 5 }]);
+    res = await listFriendRequests(
+        fakeApi({ getFriendRecommendations: recomm, getSentFriendRequest: new ZaloApiError("", 112) }),
+    );
+    assert.deepEqual(res.body.sent, []);
+    res = await listFriendRequests(fakeApi({ getFriendRecommendations: new ZaloApiError("hỏng", 500) }));
+    assert.deepEqual(res, { status: 502, body: { code: 500, error: "hỏng" } });
+});
+
+test("answerFriendRequest: reject / undo theo uid", async () => {
+    let api = fakeApi();
+    assert.equal((await answerFriendRequest(api, { uid: "1234567" }, "reject")).status, 200);
+    assert.deepEqual(api.calls, [["rejectFriendRequest", "1234567"]]);
+    api = fakeApi();
+    assert.equal((await answerFriendRequest(api, { uid: "1234567" }, "undo")).status, 200);
+    assert.deepEqual(api.calls, [["undoFriendRequest", "1234567"]]);
+    assert.equal((await answerFriendRequest(fakeApi(), { uid: "x" }, "reject")).status, 400);
+    assert.equal((await answerFriendRequest(fakeApi(), { uid: "1234567" }, "delete")).status, 400);
+});
+
+test("nhắc hẹn 1-1: kiểm đầu vào, xem (sớm trước), sửa gửi đủ trường, xoá", async () => {
+    assert.deepEqual(reminderOptions({ title: " Tái khám ", start_time: 5, repeat: 3, emoji: "🐾" }), {
+        options: { title: "Tái khám", startTime: 5, repeat: 3, emoji: "🐾" },
+    });
+    assert.ok(reminderOptions({ title: "x".repeat(1001), start_time: 5 }).error);
+    const raw = (id, start, title) => ({
+        reminderId: id,
+        startTime: start,
+        params: { title },
+        emoji: "⏰",
+        repeat: 0,
+        creatorUid: 9,
+    });
+    let api = fakeApi({ getListReminder: [raw("R2", 200, "Sau"), raw("R1", 100, "Trước"), { startTime: 1 }] });
+    const list = await listUserReminders(api, { thread_id: "111222333" });
+    assert.deepEqual(
+        list.body.reminders.map((r) => [r.reminder_id, r.title]),
+        [
+            ["R1", "Trước"],
+            ["R2", "Sau"],
+        ],
+    );
+    assert.deepEqual(api.calls[0], ["getListReminder", { page: 1, count: 50 }, "111222333", ThreadType.User]);
+
+    api = fakeApi({ editReminder: (o) => ({ ...o, params: { title: o.title }, reminderId: o.topicId }) });
+    const edited = await editUserReminder(api, {
+        thread_id: "111222333",
+        reminder_id: "R1",
+        title: "Tiêm",
+        start_time: 7,
+    });
+    assert.equal(edited.status, 200);
+    // Zalo ghi đè mọi trường: luôn gửi repeat và emoji (mặc định ⏰).
+    assert.deepEqual(api.calls[0], [
+        "editReminder",
+        { title: "Tiêm", startTime: 7, repeat: 0, emoji: "⏰", topicId: "R1" },
+        "111222333",
+        ThreadType.User,
+    ]);
+    assert.equal(edited.body.reminder.reminder_id, "R1");
+    assert.equal(
+        (await editUserReminder(fakeApi(), { thread_id: "111222333", title: "x", start_time: 7 })).status,
+        400,
+    );
+
+    api = fakeApi();
+    assert.equal((await removeUserReminder(api, { thread_id: "111222333", reminder_id: "R1" })).status, 200);
+    assert.deepEqual(api.calls[0], ["removeReminder", "R1", "111222333", ThreadType.User]);
+});
+
+test("markSeen: gửi đúng dữ liệu tin cuối của khách; chưa có tin thì bỏ qua", async () => {
+    const d = {
+        msgId: 11,
+        cliMsgId: 22,
+        uidFrom: "333",
+        idTo: "444",
+        msgType: "webchat",
+        st: 3,
+        at: 5,
+        cmd: 501,
+        ts: "9",
+        content: "hi",
+    };
+    assert.deepEqual(seenParams(d), {
+        msgId: "11",
+        cliMsgId: "22",
+        uidFrom: "333",
+        idTo: "444",
+        msgType: "webchat",
+        st: 3,
+        at: 5,
+        cmd: 501,
+        ts: "9",
+    });
+    let api = fakeApi();
+    assert.deepEqual(await markSeen(api, d, false), { status: 200, body: { seen: true } });
+    assert.equal(api.calls[0][0], "sendSeenEvent");
+    assert.equal(api.calls[0][2], ThreadType.User);
+    api = fakeApi();
+    assert.deepEqual(await markSeen(api, undefined, false), { status: 200, body: { seen: false } });
+    assert.equal(api.calls.length, 0);
+});
+
+test("sendTyping, sendContactCard, sendLinkPreview", async () => {
+    let api = fakeApi();
+    assert.equal((await sendTyping(api, { thread_id: "111222333", is_group: true })).status, 200);
+    assert.deepEqual(api.calls[0], ["sendTypingEvent", "111222333", ThreadType.Group]);
+    assert.equal((await sendTyping(fakeApi(), { thread_id: "" })).status, 400);
+
+    const normalize = (p) => (p === "0901234567" ? "84901234567" : null);
+    api = fakeApi({ sendCard: { msgId: 77 } });
+    assert.deepEqual(await sendContactCard(api, { thread_id: "111222333", user_id: "5556667" }, normalize), {
+        status: 200,
+        body: { message_id: "77", uid: "5556667", name: "" },
+    });
+    assert.deepEqual(api.calls[0], ["sendCard", { userId: "5556667" }, "111222333", ThreadType.User]);
+    api = fakeApi({ findUser: { uid: 888999, display_name: "BS Lan" }, sendCard: { msgId: 78 } });
+    const byPhone = await sendContactCard(api, { thread_id: "111222333", phone: "0901234567" }, normalize);
+    assert.equal(byPhone.body.uid, "888999");
+    assert.equal(byPhone.body.name, "BS Lan");
+    assert.deepEqual(api.calls[1][1], { userId: "888999", phoneNumber: "84901234567" });
+    assert.equal((await sendContactCard(fakeApi(), { thread_id: "111222333", phone: "abc" }, normalize)).status, 400);
+    assert.equal(
+        (await sendContactCard(fakeApi({ findUser: {} }), { thread_id: "111222333", phone: "0901234567" }, normalize))
+            .status,
+        404,
+    );
+
+    api = fakeApi({ sendLink: { msgId: "L1" } });
+    assert.deepEqual(
+        await sendLinkPreview(api, { thread_id: "111222333", url: "https://vetgo.vn/dat-lich", text: "Đặt lịch" }),
+        {
+            status: 200,
+            body: { message_id: "L1" },
+        },
+    );
+    assert.deepEqual(api.calls[0][1], { link: "https://vetgo.vn/dat-lich", msg: "Đặt lịch" });
+    for (const url of ["javascript:alert(1)", "ftp://x", "vetgo.vn", ""]) {
+        assert.equal((await sendLinkPreview(fakeApi(), { thread_id: "111222333", url })).status, 400, url);
+    }
 });

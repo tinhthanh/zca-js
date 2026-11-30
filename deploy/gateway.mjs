@@ -28,6 +28,21 @@ import {
     tooLargeText,
 } from "./content.mjs";
 import { handleCallSignal } from "./call.mjs";
+import {
+    answerFriendRequest,
+    befriend,
+    editUserReminder,
+    listFriendRequests,
+    listUserReminders,
+    markSeen,
+    reminderOptions,
+    removeUserReminder,
+    requestFriendByUid,
+    sendContactCard,
+    sendLinkPreview,
+    sendTyping,
+    zaloFailure,
+} from "./actions.mjs";
 
 export { describeContent };
 
@@ -81,6 +96,8 @@ const quotable = new RecentMessages(2048);
 // thu hồi (undo) cần cả cliMsgId mà sendMessage không trả về.
 const sentEchoes = new RecentMessages(2048);
 const botRecalled = new RecentMessages(512); // `${account}:${msgId|cliMsgId}` bot đã thu hồi
+// `${account}:${threadId}` -> dữ liệu tin cuối của khách: báo "đã xem" (sendSeenEvent) cần nguyên tin.
+const lastInbound = new RecentMessages(2048);
 let pendingEchoes = []; // tin bot đang gửi, chờ listener báo lại (isSelf)
 
 export const gatewayEnabled = () => Boolean(GATEWAY_URL);
@@ -120,7 +137,7 @@ export function forgetAccount(account, file = RECENT_FILE) {
     for (const map of [profiles, groupSettings, lastTyping]) {
         for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
     }
-    for (const store of [botSent, quotable, sentEchoes, botRecalled]) store.forget(prefix);
+    for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound]) store.forget(prefix);
     pendingEchoes = pendingEchoes.filter((p) => p.account !== account);
     if (recent.forget(prefix) > 0) {
         recentDirty = true;
@@ -392,6 +409,7 @@ async function postEvent(account, threadId, isGroup, kind, senderName, text, mes
 /** Chuyển một tin sang gateway: tin khách thành inbound, tin chủ tài khoản thành ghi chú. */
 export async function forwardMessage(account, api, message) {
     rememberMessage(account, message);
+    if (!message.isSelf && message.data?.msgId) lastInbound.remember([`${account}:${message.threadId}`], message.data);
     const isGroup = message.type === ThreadType.Group;
     if (isRedundantNotice(message)) return;
     const notice = systemNoticeText(message);
@@ -1005,12 +1023,6 @@ function maskPhone(phone) {
     return s.length > 6 ? `${s.slice(0, 3)}****${s.slice(-3)}` : "****";
 }
 
-/** Lỗi Zalo thô cho omi: 502 kèm mã gốc (null nếu là lỗi mạng). */
-function zaloFailure(error, extra = {}) {
-    const code = error instanceof ZaloApiError && error.code != null ? error.code : null;
-    return { status: 502, body: { ...extra, code, error: String(error?.message || error) } };
-}
-
 /**
  * Kết bạn với khách theo số điện thoại (omi outreach). Trả {status, body}:
  * friend/sent (200, kèm uid, global_id, name, avatar), invalid_phone (422),
@@ -1041,26 +1053,7 @@ export async function requestFriend(api, payload) {
         name: user.display_name || user.zalo_name || "",
         avatar: user.avatar || "",
     };
-    const ok = (status) => ({ status: 200, body: { status, ...info } });
-    try {
-        const state = await api.getFriendRequestStatus(uid);
-        if (state?.is_friend) return ok("friend");
-        if (state?.is_requested) return ok("sent");
-        if (state?.is_requesting) {
-            await api.acceptFriendRequest(uid);
-            return ok("friend");
-        }
-        await api.sendFriendRequest(message, uid);
-        return ok("sent");
-    } catch (error) {
-        const code = error instanceof ZaloApiError ? error.code : null;
-        // 225: đã là bạn; 222: khách đã mời mình, Zalo coi lời mời là chấp nhận.
-        if (code === 225 || code === 222) return ok("friend");
-        if (code === 215) {
-            return { status: 403, body: { status: "blocked", code: 215, error: "Khách đã chặn tài khoản Zalo này." } };
-        }
-        return zaloFailure(error, { status: "error" });
-    }
+    return befriend(api, uid, message, info);
 }
 
 /**
@@ -1086,18 +1079,15 @@ export async function friendStatus(api, payload) {
     }
 }
 
-/** Nhắc hẹn 1-1 với khách (createReminder). Trả {status, body}: 200 {reminder_id}, 400, 502 {code, error}. */
+/**
+ * Nhắc hẹn 1-1 với khách (createReminder). `repeat`: 0 không lặp (mặc định), 1 ngày, 2 tuần, 3 tháng.
+ * Trả {status, body}: 200 {reminder_id}, 400, 502 {code, error}.
+ */
 export async function createUserReminder(api, payload) {
     const threadId = String(payload?.thread_id || "").trim();
     if (!/^\d{5,25}$/.test(threadId)) return { status: 400, body: { error: "thread_id phải là uid Zalo (chữ số)." } };
-    const title = typeof payload?.title === "string" ? payload.title.trim() : "";
-    if (!title) return { status: 400, body: { error: "Thiếu nội dung nhắc hẹn." } };
-    const startTime = payload?.start_time;
-    if (!Number.isSafeInteger(startTime) || startTime <= 0) {
-        return { status: 400, body: { error: "start_time phải là thời điểm (ms epoch)." } };
-    }
-    const options = { title, startTime };
-    if (typeof payload.emoji === "string" && payload.emoji) options.emoji = payload.emoji;
+    const { options, error } = reminderOptions(payload);
+    if (error) return { status: 400, body: { error } };
     try {
         const result = await api.createReminder(options, threadId, ThreadType.User);
         const id = result?.reminderId;
@@ -1158,6 +1148,52 @@ async function handleReminder(req, res) {
     replyJSON(res, status, body);
 }
 
+/**
+ * Thao tác trong actions.mjs: kiểm token, đọc JSON, tìm phiên của `account`, ghi log (không ghi nội dung, số điện
+ * thoại), trả {status, body} của hàm. `run(api, payload)`; `onOk(payload, body)` sau khi thành công.
+ */
+function actionHandler(label, run, onOk = null) {
+    return async (req, res) => {
+        if (req.headers.authorization !== `Bearer ${GATEWAY_TOKEN}`) return reply(res, 401, "unauthorized");
+        const payload = await readJSON(req, res);
+        if (!payload) return;
+        const api = apis.get(payload.account);
+        if (!api) return replyJSON(res, 404, { code: null, error: UNKNOWN_ACCOUNT });
+        const { status, body } = await run(api, payload);
+        if (status === 200) {
+            onOk?.(payload, body);
+        } else {
+            const code = body?.code != null ? `, mã ${body.code}` : "";
+            log(payload.account, "gateway", `❌ ${label} thất bại (${status}${code}).`);
+        }
+        replyJSON(res, status, body);
+    };
+}
+
+/** Tin bot gửi ngoài /send (danh thiếp, link): nhớ id để tin vọng lại không thành "chủ tài khoản tự gửi". */
+const rememberSent = (payload, body) => {
+    if (body?.message_id) botSent.remember([`${payload.account}:${body.message_id}`], true);
+};
+
+/** Đường của các thao tác theo hội thoại (POST, cùng token với /send). */
+export const ACTION_ROUTES = {
+    "/friend/request-uid": actionHandler("Kết bạn", requestFriendByUid, (p, b) =>
+        log(p.account, "gateway", `Kết bạn ${p.uid}: ${b.status}.`),
+    ),
+    "/friend/requests": actionHandler("Xem lời mời kết bạn", (api) => listFriendRequests(api)),
+    "/friend/reject": actionHandler("Từ chối lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "reject")),
+    "/friend/undo": actionHandler("Thu hồi lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "undo")),
+    "/reminder/list": actionHandler("Xem nhắc hẹn", listUserReminders),
+    "/reminder/edit": actionHandler("Sửa nhắc hẹn", editUserReminder),
+    "/reminder/remove": actionHandler("Xoá nhắc hẹn", removeUserReminder),
+    "/seen": actionHandler("Báo đã xem", (api, p) =>
+        markSeen(api, lastInbound.get(`${p.account}:${p.thread_id}`), !!p.is_group),
+    ),
+    "/typing": actionHandler("Báo đang soạn", sendTyping),
+    "/card": actionHandler("Gửi danh thiếp", (api, p) => sendContactCard(api, p, normalizePhone), rememberSent),
+    "/link": actionHandler("Gửi link", sendLinkPreview, rememberSent),
+};
+
 /** zalo-call gửi lệnh báo hiệu cuộc gọi qua phiên của bot (deploy/call.mjs). */
 async function handleCallSignalRequest(req, res) {
     if (req.headers.authorization !== `Bearer ${GATEWAY_TOKEN}`) return reply(res, 401, "unauthorized");
@@ -1189,6 +1225,8 @@ export function startSendServer(extra = null) {
             handleFriendStatus(req, res).catch(() => reply(res, 500, "error"));
         } else if (req.method === "POST" && req.url === "/reminder") {
             handleReminder(req, res).catch(() => reply(res, 500, "error"));
+        } else if (req.method === "POST" && Object.hasOwn(ACTION_ROUTES, req.url)) {
+            ACTION_ROUTES[req.url](req, res).catch(() => reply(res, 500, "error"));
         } else if (req.method === "POST" && req.url === "/call/signal") {
             handleCallSignalRequest(req, res).catch(() => reply(res, 500, "error"));
         } else if (extra && req.headers.authorization === `Bearer ${GATEWAY_TOKEN}`) {
