@@ -108,14 +108,16 @@ export function rememberReminderAct(payload) {
 }
 
 /**
- * Thông báo nhắc hẹn của chính tài khoản ngay sau khi bot vừa thao tác nhắc hẹn trong thread đó (gateway đã ghi lại).
- * Thông báo của khách (không isSelf) vẫn thành ghi chú như cũ.
+ * Thông báo nhắc hẹn ngay sau khi bot vừa thao tác nhắc hẹn trong thread đó (gateway đã ghi lại): thẻ của chính tài
+ * khoản (isSelf), và tin hệ thống webchat "… đổi thời gian / xóa nhắc hẹn …" (Zalo không đánh isSelf cho tin này; đo
+ * 30/11/2026). Ngoài khung 2 phút, hay ở thread khác, thông báo vẫn thành ghi chú như cũ.
  */
 export function isOwnReminderEcho(account, message, notice, now = Date.now()) {
-    if (!message.isSelf) return false;
     const until = botReminderActs.get(`${account}:${message.threadId}`);
     if (!until || until < now) return false;
-    return message.data?.msgType === "chat.ecard" || /nhắc hẹn|reminder/i.test(notice || "");
+    const type = message.data?.msgType;
+    if (type === "chat.ecard") return !!message.isSelf;
+    return (message.isSelf || type === "webchat") && /nhắc hẹn|reminder/i.test(notice || "");
 }
 let pendingEchoes = []; // tin bot đang gửi, chờ listener báo lại (isSelf)
 

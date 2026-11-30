@@ -1713,5 +1713,10 @@ test("isOwnReminderEcho: bỏ thông báo nhắc hẹn của chính tài khoản
     assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}, "999888777"), "🎴", now), false);
     assert.equal(isOwnReminderEcho("other", own("chat.ecard", {}), "🎴", now), false);
     assert.equal(isOwnReminderEcho("acc", { ...own("chat.ecard", {}), isSelf: false }, "🎴", now), false);
+    // Tin hệ thống webchat sửa / xoá nhắc hẹn: Zalo không đánh isSelf, vẫn bỏ (trong khung, đúng thread).
+    const sys = () => ({ isSelf: false, threadId: "555666777", data: { msgType: "webchat", content: {} } });
+    assert.equal(isOwnReminderEcho("acc", sys(), "Nguyễn Văn A xóa nhắc hẹn Tiêm.", now), true);
+    assert.equal(isOwnReminderEcho("acc", sys(), "Bạn vừa kết bạn với Lan", now), false);
+    assert.equal(isOwnReminderEcho("acc", { ...sys(), data: { msgType: "chat.photo" } }, "nhắc hẹn", now), false);
     assert.equal(isOwnReminderEcho("acc", own("chat.ecard", {}), "🎴", now + 3 * 60 * 1000), false);
 });
