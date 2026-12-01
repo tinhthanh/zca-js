@@ -2,6 +2,7 @@
 // nhắc hẹn 1-1 (xem, sửa, xoá), đã xem / đang soạn, danh thiếp, link có xem trước.
 // Hàm thuần nhận `api` của zca-js và trả {status, body}: test không cần Zalo (deploy/tests/deploy.test.mjs).
 import { ThreadType, ZaloApiError } from "../dist/index.js";
+import { limitedBody } from "./directory.mjs";
 
 const UID = /^\d{5,25}$/;
 const REPEATS = new Set([0, 1, 2, 3]); // ReminderRepeatMode: không lặp, hằng ngày, hằng tuần, hằng tháng
@@ -238,7 +239,7 @@ export async function sendTyping(api, payload) {
  * Gửi danh thiếp Zalo của `user_id` (hay của số `phone`, tra ra uid) vào hội thoại. Trả {status, body:{message_id,
  * uid, name}}; gateway nhớ message_id để tin vọng lại không thành "chủ tài khoản tự gửi".
  */
-export async function sendContactCard(api, payload, normalizePhone) {
+export async function sendContactCard(api, payload, normalizePhone, resolvePhone = null) {
     const threadId = String(payload?.thread_id ?? "").trim();
     if (!/^\d{5,25}$/.test(threadId)) return bad("thread_id không hợp lệ.");
     let userId = uidOf(payload?.user_id);
@@ -256,13 +257,24 @@ export async function sendContactCard(api, payload, normalizePhone) {
     } else {
         phone = normalizePhone(payload?.phone) || "";
         if (!phone) return bad("Nhập số điện thoại Zalo cần gửi danh thiếp.");
-        try {
-            const user = await api.findUser(phone);
-            if (!user?.uid) return { status: 404, body: { error: "Không tìm thấy tài khoản Zalo với số này." } };
-            userId = String(user.uid);
-            name = user.display_name || user.zalo_name || "";
-        } catch (error) {
-            return zaloFailure(error);
+        if (resolvePhone) {
+            // Qua danh bạ (directory.mjs): số đã biết thì không tốn lượt tìm số của Zalo.
+            const found = await resolvePhone(phone);
+            if (found.kind === "limited") return { status: 429, body: limitedBody(found) };
+            if (found.kind === "error") return { status: 502, body: { code: found.code, error: found.error } };
+            if (found.kind !== "found")
+                return { status: 404, body: { error: "Không tìm thấy tài khoản Zalo với số này." } };
+            userId = found.uid;
+            name = found.name || "";
+        } else {
+            try {
+                const user = await api.findUser(phone);
+                if (!user?.uid) return { status: 404, body: { error: "Không tìm thấy tài khoản Zalo với số này." } };
+                userId = String(user.uid);
+                name = user.display_name || user.zalo_name || "";
+            } catch (error) {
+                return zaloFailure(error);
+            }
         }
     }
     try {

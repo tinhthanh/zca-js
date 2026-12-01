@@ -87,6 +87,25 @@ import {
     cachedFriends,
     FRIENDS_CACHE_MS,
 } from "../gateway.mjs";
+import {
+    directoryConfig,
+    friendEventUid,
+    isLimitError,
+    resolveReply,
+    SearchBudget,
+    ZaloDirectory,
+} from "../directory.mjs";
+
+/** Danh bạ riêng cho một test (không dùng chung bảng, lượt với test khác); không chờ giãn cách thật. */
+function freshDir(env = {}, opts = {}) {
+    return new ZaloDirectory({
+        config: directoryConfig(env),
+        normalizePhone,
+        load: (api) => listFriends(api),
+        sleep: async () => {},
+        ...opts,
+    });
+}
 
 function tempDir() {
     return fs.mkdtempSync(path.join(os.tmpdir(), "zalo-deploy-"));
@@ -1246,10 +1265,10 @@ const zaloInfo = { uid: "111222333", global_id: "G123", name: "Khách A", avatar
 
 test("requestFriend: số sai dạng hoặc mã 219 là invalid_phone (422)", async () => {
     const api = fakeFriendApi({ user: zaloUser });
-    assert.deepEqual((await requestFriend(api, { phone: "abc" })).status, 422);
+    assert.deepEqual((await requestFriend(api, { phone: "abc" }, freshDir())).status, 422);
     assert.equal(api.calls.length, 0); // không gọi Zalo khi số sai dạng
     const bad = fakeFriendApi({ find: new ZaloApiError("Số điện thoại không hợp lệ", 219) });
-    assert.deepEqual(await requestFriend(bad, { phone: "0901234567" }), {
+    assert.deepEqual(await requestFriend(bad, { phone: "0901234567" }, freshDir()), {
         status: 422,
         body: { status: "invalid_phone", code: 219, error: "Số điện thoại không hợp lệ." },
     });
@@ -1257,41 +1276,62 @@ test("requestFriend: số sai dạng hoặc mã 219 là invalid_phone (422)", as
 
 test("requestFriend: tự đổi số về 84... trước findUser, không phụ thuộc ngôn ngữ phiên", async () => {
     const api = fakeFriendApi({ user: zaloUser, state: { is_friend: 1 } });
-    await requestFriend(api, { phone: "0901 234.567" });
+    await requestFriend(api, { phone: "0901 234.567" }, freshDir());
     assert.deepEqual(api.calls[0], ["findUser", "84901234567"]);
 });
 
 test("requestFriend: không có uid (zca-js nuốt mã 216) là not_found (404)", async () => {
     for (const user of [undefined, null, {}, { uid: "" }]) {
-        const res = await requestFriend(fakeFriendApi({ user }), { phone: "0901234567" });
+        const res = await requestFriend(fakeFriendApi({ user }), { phone: "0901234567" }, freshDir());
         assert.equal(res.status, 404);
         assert.equal(res.body.status, "not_found");
     }
 });
 
 test("requestFriend: lỗi khác của findUser là 502 giữ mã thô; lỗi mạng mã null", async () => {
-    const res = await requestFriend(fakeFriendApi({ find: new ZaloApiError("quá giới hạn", 221) }), {
-        phone: "0901234567",
-    });
-    assert.deepEqual(res, { status: 502, body: { status: "error", code: 221, error: "quá giới hạn" } });
-    const net = await requestFriend(fakeFriendApi({ find: new Error("fetch failed") }), { phone: "0901234567" });
+    const res = await requestFriend(
+        fakeFriendApi({ find: new ZaloApiError("lạ", 223) }),
+        { phone: "0901234567" },
+        freshDir(),
+    );
+    assert.deepEqual(res, { status: 502, body: { status: "error", code: 223, error: "lạ" } });
+    const net = await requestFriend(
+        fakeFriendApi({ find: new Error("fetch failed") }),
+        { phone: "0901234567" },
+        freshDir(),
+    );
     assert.deepEqual(net, { status: 502, body: { status: "error", code: null, error: "fetch failed" } });
+});
+
+test("requestFriend: Zalo báo giới hạn tìm số thì 429 limited, tạm dừng tìm số của tài khoản", async () => {
+    const dir = freshDir();
+    const api = fakeFriendApi({ find: new ZaloApiError("quá giới hạn", 221) });
+    const res = await requestFriend(api, { account: "a", phone: "0901234567" }, dir);
+    assert.equal(res.status, 429);
+    assert.equal(res.body.status, "limited");
+    assert.equal(res.body.code, "search_limited");
+    assert.equal(res.body.reason, "paused");
+    assert.ok(res.body.retry_after > Date.now());
+    // Đang tạm dừng: số khác cũng không gọi findUser.
+    const again = await requestFriend(api, { account: "a", phone: "0907654321" }, dir);
+    assert.equal(again.status, 429);
+    assert.equal(api.calls.filter(([n]) => n === "findUser").length, 1);
 });
 
 test("requestFriend: theo getFriendRequestStatus (bạn, đã mời, khách mời mình)", async () => {
     const friend = fakeFriendApi({ user: zaloUser, state: { is_friend: 1, is_requested: 0, is_requesting: 0 } });
-    assert.deepEqual(await requestFriend(friend, { phone: "0901234567" }), {
+    assert.deepEqual(await requestFriend(friend, { phone: "0901234567" }, freshDir()), {
         status: 200,
         body: { status: "friend", action: "none", ...zaloInfo },
     });
     assert.ok(!friend.calls.some(([name]) => name === "send"));
 
     const requested = fakeFriendApi({ user: zaloUser, state: { is_friend: 0, is_requested: 1, is_requesting: 0 } });
-    assert.deepEqual((await requestFriend(requested, { phone: "0901234567" })).body.status, "sent");
+    assert.deepEqual((await requestFriend(requested, { phone: "0901234567" }, freshDir())).body.status, "sent");
     assert.ok(!requested.calls.some(([name]) => name === "send"));
 
     const requesting = fakeFriendApi({ user: zaloUser, state: { is_friend: 0, is_requested: 0, is_requesting: 1 } });
-    const res = await requestFriend(requesting, { phone: "0901234567" });
+    const res = await requestFriend(requesting, { phone: "0901234567" }, freshDir());
     assert.equal(res.status, 200);
     assert.equal(res.body.status, "friend");
     assert.deepEqual(requesting.calls.at(-1), ["accept", "111222333"]);
@@ -1301,12 +1341,12 @@ test("requestFriend: theo getFriendRequestStatus (bạn, đã mời, khách mờ
         state: { is_requesting: 1 },
         accept: new ZaloApiError("lỗi", 500),
     });
-    assert.deepEqual((await requestFriend(acceptFails, { phone: "0901234567" })).body.code, 500);
+    assert.deepEqual((await requestFriend(acceptFails, { phone: "0901234567" }, freshDir())).body.code, 500);
 });
 
 test("requestFriend: gửi lời mời và ánh xạ mã 225, 222, 215, mã khác", async () => {
     const api = fakeFriendApi({ user: zaloUser });
-    assert.deepEqual(await requestFriend(api, { phone: "+84901234567", message: "Chào bạn" }), {
+    assert.deepEqual(await requestFriend(api, { phone: "+84901234567", message: "Chào bạn" }, freshDir()), {
         status: 200,
         body: { status: "sent", action: "sent", ...zaloInfo },
     });
@@ -1316,25 +1356,41 @@ test("requestFriend: gửi lời mời và ánh xạ mã 225, 222, 215, mã khá
         [225, "none"],
         [222, "accepted"],
     ]) {
-        const res = await requestFriend(fakeFriendApi({ user: zaloUser, send: new ZaloApiError("x", code) }), {
-            phone: "0901234567",
-        });
+        const res = await requestFriend(
+            fakeFriendApi({ user: zaloUser, send: new ZaloApiError("x", code) }),
+            {
+                phone: "0901234567",
+            },
+            freshDir(),
+        );
         assert.deepEqual(res, { status: 200, body: { status: "friend", action, ...zaloInfo } });
     }
-    const blocked = await requestFriend(fakeFriendApi({ user: zaloUser, send: new ZaloApiError("chặn", 215) }), {
-        phone: "0901234567",
-    });
+    const blocked = await requestFriend(
+        fakeFriendApi({ user: zaloUser, send: new ZaloApiError("chặn", 215) }),
+        {
+            phone: "0901234567",
+        },
+        freshDir(),
+    );
     assert.equal(blocked.status, 403);
     assert.equal(blocked.body.status, "blocked");
     assert.equal(blocked.body.code, 215);
 
-    const other = await requestFriend(fakeFriendApi({ user: zaloUser, send: new ZaloApiError("lạ", 223) }), {
-        phone: "0901234567",
-    });
+    const other = await requestFriend(
+        fakeFriendApi({ user: zaloUser, send: new ZaloApiError("lạ", 223) }),
+        {
+            phone: "0901234567",
+        },
+        freshDir(),
+    );
     assert.deepEqual(other, { status: 502, body: { status: "error", code: 223, error: "lạ" } });
-    const net = await requestFriend(fakeFriendApi({ user: zaloUser, state: new Error("timeout") }), {
-        phone: "0901234567",
-    });
+    const net = await requestFriend(
+        fakeFriendApi({ user: zaloUser, state: new Error("timeout") }),
+        {
+            phone: "0901234567",
+        },
+        freshDir(),
+    );
     assert.deepEqual(net, { status: 502, body: { status: "error", code: null, error: "timeout" } });
 });
 
@@ -1750,7 +1806,7 @@ test("listFriends: bỏ tài khoản không còn dùng và người đã chặn,
     });
 });
 
-test("cachedFriends: dùng lại trong 5 phút, refresh hay hết hạn thì gọi lại", async () => {
+test("cachedFriends: dùng lại trong 5 phút; refresh chỉ tải lại khi lần trước đã qua 1 phút; hết hạn thì gọi lại", async () => {
     const api = fakeApi({ getAllFriends: [{ userId: "1", displayName: "An", isValid: 1 }] });
     const t0 = 1_000_000;
     const first = await cachedFriends(api, { account: "acc-cache" }, t0);
@@ -1758,8 +1814,262 @@ test("cachedFriends: dùng lại trong 5 phút, refresh hay hết hạn thì g�
     assert.equal(first.body.cached_at, t0);
     await cachedFriends(api, { account: "acc-cache" }, t0 + 1000);
     assert.equal(api.calls.length, 1);
-    await cachedFriends(api, { account: "acc-cache", refresh: true }, t0 + 2000);
+    // Bấm tải lại ngay: vẫn dùng danh sách vừa tải (không gọi Zalo liên tục).
+    const soon = await cachedFriends(api, { account: "acc-cache", refresh: true }, t0 + 2000);
+    assert.equal(api.calls.length, 1);
+    assert.equal(soon.body.cached_at, t0);
+    await cachedFriends(api, { account: "acc-cache", refresh: true }, t0 + 61_000);
     assert.equal(api.calls.length, 2);
-    await cachedFriends(api, { account: "acc-cache" }, t0 + 2000 + FRIENDS_CACHE_MS + 1);
+    await cachedFriends(api, { account: "acc-cache" }, t0 + 61_000 + FRIENDS_CACHE_MS + 1);
     assert.equal(api.calls.length, 3);
+});
+
+// --- Danh bạ Zalo (directory.mjs) ---
+
+const findApi = (impl = {}) =>
+    fakeApi({ findUser: { uid: 900111, display_name: "Khách B", avatar: "b.jpg" }, ...impl });
+const findCount = (api) => api.calls.filter(([n]) => n === "findUser").length;
+
+test("danh bạ: tra lần đầu gọi findUser, lần sau dùng bảng (không tốn lượt); 0... và 84... là một số", async () => {
+    const dir = freshDir();
+    const api = findApi();
+    const first = await dir.resolve(api, "a", "0901 234 567");
+    assert.deepEqual(first, {
+        kind: "found",
+        uid: "900111",
+        name: "Khách B",
+        avatar: "b.jpg",
+        globalId: "",
+        source: "zalo",
+    });
+    const again = await dir.resolve(api, "a", "+84901234567");
+    assert.equal(again.source, "table");
+    assert.equal(findCount(api), 1);
+    assert.equal(dir.budget("a").used, 1);
+    // Bảng theo tài khoản: tài khoản khác tra lại.
+    await dir.resolve(api, "b", "0901234567");
+    assert.equal(findCount(api), 2);
+});
+
+test("danh bạ: số không có Zalo và số sai (219) được nhớ; lỗi khác không nhớ", async () => {
+    const dir = freshDir({ ZALO_SEARCH_INTERACTIVE_GAP_MS: "0" });
+    const none = findApi({ findUser: {} });
+    assert.equal((await dir.resolve(none, "a", "0901000001")).kind, "not_found");
+    assert.equal((await dir.resolve(none, "a", "0901000001")).source, "table");
+    const bad = findApi({ findUser: new ZaloApiError("Số không hợp lệ", 219) });
+    assert.equal((await dir.resolve(bad, "a", "0901000002")).kind, "invalid");
+    assert.equal((await dir.resolve(bad, "a", "0901000002")).source, "table");
+    const odd = findApi({ findUser: new ZaloApiError("lạ", 223) });
+    assert.deepEqual(await dir.resolve(odd, "a", "0901000003"), {
+        kind: "error",
+        code: 223,
+        error: "lạ",
+        source: "zalo",
+    });
+    await dir.resolve(odd, "a", "0901000003");
+    assert.equal(findCount(odd), 2);
+    assert.equal((await dir.resolve(odd, "a", "abc")).kind, "invalid");
+    assert.equal(findCount(odd), 2);
+});
+
+test("danh bạ: số của bạn bè (danh sách đã tải) ra uid không tốn lượt tìm số", async () => {
+    const dir = freshDir();
+    const api = fakeApi({
+        getAllFriends: [{ userId: "777", displayName: "Bạn C", isValid: 1, phoneNumber: "84909000111" }],
+        findUser: new Error("không được gọi"),
+    });
+    await dir.friends.get(api, "a");
+    const res = await dir.resolve(api, "a", "0909000111");
+    assert.equal(res.kind, "found");
+    assert.equal(res.uid, "777");
+    assert.ok(["friends", "table"].includes(res.source));
+    assert.equal(findCount(api), 0);
+    assert.equal(dir.budget("a").used, 0);
+});
+
+test("danh bạ: nguồn tra thêm bằng use() chạy trước findUser", async () => {
+    const dir = freshDir();
+    dir.use({
+        name: "crm",
+        lookup: ({ phone }) =>
+            phone === "84901234567" ? { kind: "found", uid: "55555", name: "CRM", avatar: "" } : null,
+    });
+    assert.deepEqual(
+        dir.sources.map((s) => s.name),
+        ["table", "friends", "crm", "zalo"],
+    );
+    const api = findApi();
+    assert.equal((await dir.resolve(api, "a", "0901234567")).source, "crm");
+    assert.equal(findCount(api), 0);
+});
+
+test("danh bạ: hai lần tra cùng số cùng lúc chỉ gọi findUser một lần", async () => {
+    const dir = freshDir();
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const api = findApi({ findUser: async () => (await gate, { uid: 1234567 }) });
+    const both = Promise.all([dir.resolve(api, "a", "0901234567"), dir.resolve(api, "a", "84901234567")]);
+    release();
+    const [x, y] = await both;
+    assert.equal(x.uid, "1234567");
+    assert.equal(y.uid, "1234567");
+    assert.equal(findCount(api), 1);
+});
+
+test("lượt tìm số: chia theo mục đích, tổng không quá mỗi ngày, sang 0h giờ Việt Nam thì tính lại", () => {
+    const config = directoryConfig({
+        ZALO_SEARCH_PER_DAY: "4",
+        ZALO_SEARCH_INTERACTIVE_PER_DAY: "2",
+        ZALO_SEARCH_INTERACTIVE_GAP_MS: "0",
+        ZALO_SEARCH_OUTREACH_PER_DAY: "3",
+    });
+    const b = new SearchBudget(config);
+    const t0 = Date.UTC(2026, 11, 1, 3, 0); // 10h sáng giờ Việt Nam
+    assert.ok(b.reserve("interactive", t0).ok);
+    assert.ok(b.reserve("interactive", t0).ok);
+    const out = b.reserve("interactive", t0);
+    assert.equal(out.reason, "exhausted");
+    assert.equal(out.retryAt, Date.UTC(2026, 11, 1, 17, 0)); // 0h ngày 2/12 giờ Việt Nam
+    assert.ok(b.reserve("outreach", t0).ok);
+    assert.ok(b.reserve("outreach", t0).ok);
+    assert.equal(b.reserve("outreach", t0).reason, "exhausted"); // tổng 4
+    assert.equal(b.snapshot(t0).remaining, 0);
+    assert.ok(b.reserve("interactive", Date.UTC(2026, 11, 1, 17, 0)).ok);
+    // Mục đích lạ tính như interactive.
+    assert.equal(b.purposeOf("abc"), "interactive");
+});
+
+test("lượt tìm số: giãn cách ngắn thì chờ, xa hơn waitMs thì trả gap; tạm dừng khi Zalo giới hạn", () => {
+    const b = new SearchBudget(directoryConfig({}));
+    const t0 = 1_000_000_000;
+    assert.deepEqual(b.reserve("interactive", t0), { ok: true, at: t0 });
+    assert.deepEqual(b.reserve("interactive", t0), { ok: true, at: t0 + 3000 }); // chờ 3 giây
+    assert.deepEqual(b.reserve("interactive", t0), { ok: false, reason: "gap", retryAt: t0 + 6000 }); // 6 > 5 giây
+    const until = b.pause(t0, 221);
+    assert.equal(until, t0 + 3600_000);
+    assert.equal(b.reserve("outreach", t0 + 1000).reason, "paused");
+    assert.equal(b.snapshot(t0 + 1000).paused_until, until);
+    assert.ok(b.reserve("outreach", until).ok);
+});
+
+test("danh bạ: chờ giãn cách bằng sleep rồi mới gọi findUser", async () => {
+    const waits = [];
+    let now = 5_000_000;
+    const dir = freshDir({}, { now: () => now, sleep: async (ms) => waits.push(ms) });
+    const api = findApi();
+    await dir.resolve(api, "a", "0901000001");
+    await dir.resolve(api, "a", "0901000002");
+    assert.deepEqual(waits, [3000]);
+    const third = await dir.resolve(api, "a", "0901000003");
+    assert.equal(third.kind, "limited");
+    assert.equal(third.reason, "gap");
+    assert.equal(findCount(api), 2);
+});
+
+test("danh bạ: lưu xuống file rồi đọc lại giữ bảng và lượt; mục hết hạn bị bỏ", async () => {
+    let now = 10_000_000;
+    const dir = freshDir({ ZALO_DIRECTORY_NOT_FOUND_TTL_MS: "1000" }, { now: () => now });
+    await dir.resolve(findApi(), "a", "0901000001");
+    await dir.resolve(findApi({ findUser: {} }), "a", "0901000002");
+    const data = JSON.parse(JSON.stringify(dir.toJSON()));
+    now += 2000;
+    const back = freshDir({ ZALO_DIRECTORY_NOT_FOUND_TTL_MS: "1000" }, { now: () => now });
+    back.restore(data);
+    assert.equal((await back.resolve(findApi({ findUser: new Error("x") }), "a", "0901000001")).source, "table");
+    assert.equal(back.budget("a").used, 2);
+    const api = findApi({ findUser: {} });
+    await back.resolve(api, "a", "0901000002"); // "không có Zalo" đã quá hạn: tra lại
+    assert.equal(findCount(api), 1);
+    back.forget("a");
+    assert.equal(back.budget("a").used, 0);
+});
+
+test("danh sách bạn bè: nhiều yêu cầu cùng lúc một lần getAllFriends; sự kiện kết bạn cập nhật", async () => {
+    const dir = freshDir();
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const api = fakeApi({
+        getAllFriends: async () => (
+            await gate,
+            [
+                { userId: "1", displayName: "An", isValid: 1 },
+                { userId: "2", displayName: "Bình", isValid: 1 },
+            ]
+        ),
+    });
+    const t0 = 2_000_000;
+    const all = Promise.all([dir.friends.get(api, "a", {}, t0), dir.friends.get(api, "a", {}, t0)]);
+    release();
+    const [x, y] = await all;
+    assert.equal(x.body.friends.length, 2);
+    assert.equal(y.body.friends.length, 2);
+    assert.equal(api.calls.length, 1);
+    // Huỷ kết bạn: bỏ khỏi danh sách đang giữ, không gọi lại Zalo.
+    dir.status.put("a", "2", { status: "friend", uid: "2" });
+    dir.onFriendEvent("a", { type: FriendEventType.REMOVE, threadId: "2" }, "me");
+    assert.equal(dir.status.get("a", "2"), null);
+    assert.deepEqual(
+        (await dir.friends.get(api, "a", {}, t0 + 1000)).body.friends.map((f) => f.uid),
+        ["1"],
+    );
+    assert.equal(api.calls.length, 1);
+    // Bạn mới: lần mở sau (quá 1 phút) tải lại.
+    dir.onFriendEvent("a", { type: FriendEventType.ADD, threadId: "3", data: "3" }, "me");
+    await dir.friends.get(api, "a", {}, t0 + 61_000);
+    assert.equal(api.calls.length, 2);
+});
+
+test("friendEventUid: lấy phía còn lại của lời mời; ADD/REMOVE theo threadId", () => {
+    const me = "100";
+    assert.equal(friendEventUid({ type: FriendEventType.REQUEST, data: { fromUid: "100", toUid: "7" } }, me), "7");
+    assert.equal(friendEventUid({ type: FriendEventType.REQUEST, data: { fromUid: "7", toUid: "100" } }, me), "7");
+    assert.equal(friendEventUid({ type: FriendEventType.ADD, threadId: "8", data: "8" }, me), "8");
+    assert.equal(friendEventUid({ type: FriendEventType.SEEN_FRIEND_REQUEST, data: [] }, me), null);
+});
+
+test("isLimitError và resolveReply: mã cấu hình, chữ trong thông báo; mã HTTP và thân trả cho gateway", () => {
+    assert.ok(isLimitError(new ZaloApiError("Thao tác quá nhiều", 1), new Set()));
+    assert.ok(isLimitError(new ZaloApiError("x", 1000), new Set(["1000"])));
+    assert.ok(!isLimitError(new ZaloApiError("x", 1000), new Set()));
+    assert.ok(!isLimitError(new Error("too many"), new Set()));
+    assert.deepEqual(resolveReply({ kind: "found", uid: "1", name: "A", avatar: "", source: "table" }), {
+        status: 200,
+        body: { thread_id: "1", name: "A", avatar: "", source: "table" },
+    });
+    const nf = resolveReply({ kind: "not_found" });
+    assert.equal(nf.status, 404);
+    assert.ok(nf.body.error.startsWith("Không tìm thấy")); // omi-api so tiền tố này
+    assert.equal(nf.body.code, "no_zalo");
+    assert.deepEqual(resolveReply({ kind: "limited", reason: "exhausted", retryAt: 5 }).body, {
+        code: "budget_exhausted",
+        reason: "exhausted",
+        retry_after: 5,
+        error: "Hết lượt tìm số Zalo hôm nay của tài khoản này.",
+    });
+    assert.equal(resolveReply({ kind: "limited", reason: "paused", retryAt: 5 }).status, 429);
+    assert.deepEqual(resolveReply({ kind: "error", code: null, error: "x" }), {
+        status: 502,
+        body: { code: null, error: "x" },
+    });
+});
+
+test("danh thiếp theo số đi qua danh bạ: giới hạn thì 429, không gọi findUser", async () => {
+    const api = fakeApi({ sendCard: { msgId: 9 }, findUser: new Error("không được gọi") });
+    const limited = await sendContactCard(
+        api,
+        { thread_id: "111222333", phone: "0901234567" },
+        normalizePhone,
+        async () => ({ kind: "limited", reason: "paused", retryAt: 1 }),
+    );
+    assert.equal(limited.status, 429);
+    assert.equal(limited.body.code, "search_limited");
+    const ok = await sendContactCard(
+        api,
+        { thread_id: "111222333", phone: "0901234567" },
+        normalizePhone,
+        async () => ({ kind: "found", uid: "888999", name: "BS Lan" }),
+    );
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.uid, "888999");
+    assert.equal(findCount(api), 0);
 });

@@ -22,3 +22,4 @@ deploy
 !deploy/call.mjs
 !deploy/trace.mjs
 !deploy/actions.mjs
+!deploy/directory.mjs
