@@ -44,6 +44,7 @@ import {
     sendTyping,
     zaloFailure,
 } from "./actions.mjs";
+import { directoryConfig, limitedBody, resolveReply, ZaloDirectory } from "./directory.mjs";
 
 export { describeContent };
 
@@ -103,18 +104,56 @@ const lastInbound = new RecentMessages(2048);
 // nhắc hẹn Zalo gửi lại cho chính tài khoản (thẻ, "… đổi thời gian / xóa nhắc hẹn") là trùng, bỏ qua.
 const botReminderActs = new RecentMessages(512);
 const REMINDER_ECHO_MS = 2 * 60 * 1000;
-// account -> {at, body}: danh sách bạn bè (/friends) cho bảng "Gọi mới"; getAllFriends nặng, không gọi mỗi lần mở.
-const friendsCache = new Map();
-export const FRIENDS_CACHE_MS = 5 * 60 * 1000;
+// Danh bạ Zalo (directory.mjs): số -> uid đã biết, lượt tìm số, danh sách bạn bè, trạng thái kết bạn; lưu file.
+const DIRECTORY_FILE = process.env.ZALO_DIRECTORY_FILE || path.join(ACCOUNTS_DIR, "..", "zalo-directory.json");
+const DIRECTORY_SAVE_MS = 5_000;
+let directorySaveTimer = null;
+let directoryDirty = false;
+export const directory = new ZaloDirectory({
+    config: directoryConfig(),
+    normalizePhone: (raw) => normalizePhone(raw),
+    load: (api) => listFriends(api),
+    log: (account, text) => log(account, "gateway", text),
+    onChange: () => scheduleDirectorySave(),
+});
+// getAllFriends nặng: bảng "Gọi mới" dùng lại danh sách trong thời gian này (ZALO_FRIENDS_CACHE_MS).
+export const FRIENDS_CACHE_MS = directory.config.friendsTtlMs;
 
-/** /friends {refresh?}: danh sách bạn bè, dùng lại kết quả trong FRIENDS_CACHE_MS trừ khi refresh. */
+/**
+ * /friends {refresh?}: danh sách bạn bè, dùng lại trong FRIENDS_CACHE_MS; `refresh` chỉ tải lại thật khi lần tải
+ * trước đã qua ZALO_FRIENDS_REFRESH_MS. Nhiều yêu cầu cùng lúc dùng chung một lần tải.
+ */
 export async function cachedFriends(api, payload, now = Date.now()) {
-    const hit = friendsCache.get(payload.account);
-    if (hit && !payload.refresh && now - hit.at < FRIENDS_CACHE_MS)
-        return { status: 200, body: { ...hit.body, cached_at: hit.at } };
-    const res = await listFriends(api);
-    if (res.status === 200) friendsCache.set(payload.account, { at: now, body: res.body });
-    return res.status === 200 ? { status: 200, body: { ...res.body, cached_at: now } } : res;
+    return directory.friends.get(api, payload.account, { refresh: !!payload.refresh }, now);
+}
+
+/** Nạp danh bạ đã lưu (gọi một lần lúc bot khởi động). */
+export function restoreDirectory(file = DIRECTORY_FILE) {
+    try {
+        directory.restore(JSON.parse(fs.readFileSync(file, "utf8")));
+    } catch {
+        // Chưa có hoặc hỏng: bắt đầu trống (lượt tìm số tính lại từ 0).
+    }
+}
+
+/** Ghi danh bạ xuống file nếu có thay đổi chưa ghi (định kỳ và khi tắt bot). */
+export function flushDirectory(file = DIRECTORY_FILE) {
+    clearTimeout(directorySaveTimer);
+    directorySaveTimer = null;
+    if (!directoryDirty) return;
+    directoryDirty = false;
+    try {
+        writePrivateJson(file, directory.toJSON());
+    } catch (error) {
+        log("", "gateway", `Không lưu được danh bạ Zalo: ${error.message}`);
+    }
+}
+
+function scheduleDirectorySave() {
+    directoryDirty = true;
+    if (directorySaveTimer) return;
+    directorySaveTimer = setTimeout(flushDirectory, DIRECTORY_SAVE_MS);
+    directorySaveTimer.unref?.();
 }
 
 export function rememberReminderAct(payload) {
@@ -174,7 +213,8 @@ export function forgetAccount(account, file = RECENT_FILE) {
     }
     for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound, botReminderActs])
         store.forget(prefix);
-    friendsCache.delete(account);
+    directory.forget(account);
+    flushDirectory();
     pendingEchoes = pendingEchoes.filter((p) => p.account !== account);
     if (recent.forget(prefix) > 0) {
         recentDirty = true;
@@ -564,6 +604,8 @@ export async function forwardGroupEvent(account, event) {
 /** Lời mời kết bạn từ người khác thành tin của khách (thường là khách mới); các sự
  *  kiện bạn bè khác thành ghi chú trong hội thoại 1-1 đã có. */
 export async function forwardFriendEvent(account, api, event) {
+    // Trạng thái kết bạn / danh sách bạn bè đang nhớ không còn đúng (kể cả ADD, không thành ghi chú).
+    directory.onFriendEvent(account, event, api.getOwnId());
     const info = friendEventInfo(event, api.getOwnId());
     if (!info?.threadId) return;
     const minute = Math.floor(Date.now() / 60000);
@@ -1003,30 +1045,28 @@ export function normalizePhone(raw) {
     return digits;
 }
 
-/** Tìm người nhận cho tin nhân viên nhắn trước: số điện thoại -> uid, tên, ảnh. */
+/**
+ * Số điện thoại -> uid, tên, ảnh (Gọi mới, Nhắn khách mới, omi outreach), qua danh bạ: đã biết thì không tốn lượt
+ * tìm số của Zalo. `purpose`: interactive (mặc định) | outreach. Lỗi dạng JSON {code, error, retry_after?}.
+ */
 async function handleResolve(req, res) {
     if (req.headers.authorization !== `Bearer ${GATEWAY_TOKEN}`) return reply(res, 401, "unauthorized");
     const payload = await readJSON(req, res);
     if (!payload) return;
     const api = apis.get(payload.account);
-    if (!api) return reply(res, 404, "unknown account");
-    const phone = normalizePhone(payload.to);
-    if (!phone) return reply(res, 400, "Nhập số điện thoại Zalo của khách.");
-    try {
-        const user = await api.findUser(phone);
-        if (!user?.uid) return reply(res, 404, "Không tìm thấy tài khoản Zalo với số này.");
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-            JSON.stringify({
-                thread_id: String(user.uid),
-                name: user.display_name || user.zalo_name || "",
-                avatar: user.avatar || "",
-            }),
+    if (!api) return replyJSON(res, 404, { code: null, error: UNKNOWN_ACCOUNT });
+    if (!normalizePhone(payload.to))
+        return replyJSON(res, 400, { code: "invalid_phone", error: "Nhập số điện thoại Zalo của khách." });
+    const result = await directory.resolve(api, payload.account, payload.to, { purpose: payload.purpose });
+    const { status, body } = resolveReply(result);
+    if (status === 429 || status >= 500) {
+        log(
+            payload.account,
+            "gateway",
+            `Tra số ${maskPhone(normalizePhone(payload.to))}: ${body.code ?? status} (${result.reason || body.error}).`,
         );
-    } catch (error) {
-        const permanent = isPermanent(error);
-        reply(res, permanent ? 404 : 502, permanent ? "Không tìm thấy tài khoản Zalo với số này." : "resolve failed");
     }
+    replyJSON(res, status, body);
 }
 
 /**
@@ -1051,6 +1091,7 @@ async function handleAcceptFriend(req, res) {
     const api = apis.get(payload.account);
     if (!api) return reply(res, 404, "unknown account");
     const { status, message } = await acceptFriend(api, payload.user_id);
+    directory.status.invalidate(payload.account, String(payload.user_id ?? "").trim());
     if (status === 200) log(payload.account, "gateway", `Đã chấp nhận lời mời kết bạn của ${payload.user_id}.`);
     reply(res, status, message);
 }
@@ -1066,32 +1107,27 @@ function maskPhone(phone) {
  * friend/sent (200, kèm uid, global_id, name, avatar), invalid_phone (422),
  * not_found (404), blocked (403), error (502, giữ mã Zalo thô).
  */
-export async function requestFriend(api, payload) {
+export async function requestFriend(api, payload, dir = directory) {
     // Tự đổi về "84..." để findUser không phụ thuộc ngôn ngữ của phiên.
     const phone = normalizePhone(payload?.phone);
     if (!phone) return { status: 422, body: { status: "invalid_phone", error: "Số điện thoại không hợp lệ." } };
     const message = typeof payload?.message === "string" ? payload.message : "";
-    let user;
-    try {
-        user = await api.findUser(phone);
-    } catch (error) {
-        if (error instanceof ZaloApiError && error.code === 219) {
+    // Số -> uid qua danh bạ (mặc định lượt của outreach); đã biết thì không tìm số lại.
+    const found = await dir.resolve(api, payload?.account, phone, { purpose: payload?.purpose || "outreach" });
+    switch (found.kind) {
+        case "found":
+            break;
+        case "not_found":
+            return { status: 404, body: { status: "not_found", error: "Không tìm thấy tài khoản Zalo với số này." } };
+        case "invalid":
             return { status: 422, body: { status: "invalid_phone", code: 219, error: "Số điện thoại không hợp lệ." } };
-        }
-        return zaloFailure(error, { status: "error" });
+        case "limited":
+            return { status: 429, body: limitedBody(found, { status: "limited" }) };
+        default:
+            return { status: 502, body: { status: "error", code: found.code, error: found.error } };
     }
-    // zca-js nuốt mã 216 (số không có Zalo) và trả dữ liệu rỗng.
-    if (!user?.uid) {
-        return { status: 404, body: { status: "not_found", error: "Không tìm thấy tài khoản Zalo với số này." } };
-    }
-    const uid = String(user.uid);
-    const info = {
-        uid,
-        global_id: user.globalId ? String(user.globalId) : "",
-        name: user.display_name || user.zalo_name || "",
-        avatar: user.avatar || "",
-    };
-    return befriend(api, uid, message, info);
+    const info = { uid: found.uid, global_id: found.globalId || "", name: found.name, avatar: found.avatar };
+    return befriend(api, found.uid, message, info);
 }
 
 /**
@@ -1150,6 +1186,7 @@ async function handleFriendRequest(req, res) {
     const api = apis.get(payload.account);
     if (!api) return replyJSON(res, 404, { status: "error", code: null, error: UNKNOWN_ACCOUNT });
     const { status, body } = await requestFriend(api, payload);
+    if (body?.uid) directory.status.invalidate(payload.account, String(body.uid));
     const phone = maskPhone(normalizePhone(payload.phone));
     const code = body.code != null ? ` (mã ${body.code})` : "";
     log(payload.account, "gateway", `Kết bạn ${phone}: ${body.status}${code}.`);
@@ -1162,7 +1199,12 @@ async function handleFriendStatus(req, res) {
     if (!payload) return;
     const api = apis.get(payload.account);
     if (!api) return replyJSON(res, 404, { status: "error", code: null, error: UNKNOWN_ACCOUNT });
+    // Đọc gần đây thì dùng lại (sự kiện kết bạn, thao tác kết bạn xoá ngay).
+    const uid = String(payload.uid ?? "").trim();
+    const cached = directory.status.get(payload.account, uid);
+    if (cached) return replyJSON(res, 200, cached);
     const { status, body } = await friendStatus(api, payload);
+    if (status === 200) directory.status.put(payload.account, uid, body);
     if (status !== 200) {
         const code = body.code != null ? `, mã ${body.code}` : "";
         log(payload.account, "gateway", `❌ Xem trạng thái kết bạn thất bại (${status}${code}).`);
@@ -1214,14 +1256,29 @@ const rememberSent = (payload, body) => {
     if (body?.message_id) botSent.remember([`${payload.account}:${body.message_id}`], true);
 };
 
+/** Thao tác kết bạn xong: trạng thái kết bạn đang nhớ của người đó không còn đúng. */
+const forgetFriendStatus = (payload, body) => {
+    const uid = String(payload?.uid ?? payload?.user_id ?? body?.uid ?? "").trim();
+    if (uid) directory.status.invalidate(payload.account, uid);
+};
+
 /** Đường của các thao tác theo hội thoại (POST, cùng token với /send). */
 export const ACTION_ROUTES = {
-    "/friend/request-uid": actionHandler("Kết bạn", requestFriendByUid, (p, b) =>
-        log(p.account, "gateway", `Kết bạn ${p.uid}: ${b.status}.`),
-    ),
+    "/friend/request-uid": actionHandler("Kết bạn", requestFriendByUid, (p, b) => {
+        forgetFriendStatus(p, b);
+        log(p.account, "gateway", `Kết bạn ${p.uid}: ${b.status}.`);
+    }),
     "/friend/requests": actionHandler("Xem lời mời kết bạn", (api) => listFriendRequests(api)),
-    "/friend/reject": actionHandler("Từ chối lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "reject")),
-    "/friend/undo": actionHandler("Thu hồi lời mời kết bạn", (api, p) => answerFriendRequest(api, p, "undo")),
+    "/friend/reject": actionHandler(
+        "Từ chối lời mời kết bạn",
+        (api, p) => answerFriendRequest(api, p, "reject"),
+        forgetFriendStatus,
+    ),
+    "/friend/undo": actionHandler(
+        "Thu hồi lời mời kết bạn",
+        (api, p) => answerFriendRequest(api, p, "undo"),
+        forgetFriendStatus,
+    ),
     "/reminder/list": actionHandler("Xem nhắc hẹn", listUserReminders),
     "/reminder/edit": actionHandler("Sửa nhắc hẹn", editUserReminder, rememberReminderAct),
     "/reminder/remove": actionHandler("Xoá nhắc hẹn", removeUserReminder, rememberReminderAct),
@@ -1230,7 +1287,20 @@ export const ACTION_ROUTES = {
     ),
     "/typing": actionHandler("Báo đang soạn", sendTyping),
     "/friends": actionHandler("Xem danh sách bạn bè", (api, p) => cachedFriends(api, p)),
-    "/card": actionHandler("Gửi danh thiếp", (api, p) => sendContactCard(api, p, normalizePhone), rememberSent),
+    // Danh thiếp theo số: số -> uid qua danh bạ (lượt của nhân viên), không gọi findUser thẳng.
+    "/card": actionHandler(
+        "Gửi danh thiếp",
+        (api, p) =>
+            sendContactCard(api, p, normalizePhone, (phone) =>
+                directory.resolve(api, p.account, phone, { purpose: p.purpose }),
+            ),
+        rememberSent,
+    ),
+    // Lượt tìm số còn lại của tài khoản (giao diện, omi-api).
+    "/directory/budget": actionHandler("Xem lượt tìm số", (api, p) => ({
+        status: 200,
+        body: directory.budget(p.account),
+    })),
     "/link": actionHandler("Gửi link", sendLinkPreview, rememberSent),
 };
 

@@ -23,11 +23,13 @@ import {
     forwardGroupEvent,
     forwardMessage,
     forwardReaction,
+    flushDirectory,
     flushRecent,
     forgetAccount,
     forwardUndo,
     gatewayEnabled,
     registerAccount,
+    restoreDirectory,
     restoreRecent,
     startSendServer,
     unregisterAccount,
@@ -336,11 +338,13 @@ log("", "multi", `Chạy ${accounts.length} tài khoản: ${accounts.map((a) => 
 for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
         flushRecent();
+        flushDirectory();
         process.exit(0);
     });
 }
 if (gatewayEnabled()) {
     restoreRecent();
+    restoreDirectory();
     startSendServer(accountRoutes(manager, { only: ONLY_ACCOUNT }));
 } else if (accounts.length === 0) {
     log("", "multi", "Chưa có tài khoản nào trong /data/accounts - chạy dịch vụ login trước.");

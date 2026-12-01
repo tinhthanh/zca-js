@@ -22,6 +22,7 @@ deploy/
 ├── history.mjs                 # lịch sử kết nối từng tài khoản (history.json)
 ├── call.mjs                    # chuyển sự kiện gọi điện sang zalo-call (ZALO_CALL_EVENTS_URL)
 ├── trace.mjs                   # ghi payload gốc của tài khoản thử (ZALO_TRACE)
+├── directory.mjs               # danh bạ Zalo: số -> uid đã biết, lượt tìm số, bạn bè (xem "Danh bạ Zalo")
 └── tests/deploy.test.mjs       # node:test
 ```
 
@@ -52,25 +53,44 @@ docker compose restart bot
 ### Trạng thái khách và nhắn trước
 
 - `typing` và `seen_messages` của khách → `POST /v1/presence` (`typing`, `read` kèm msgId); "đang soạn" gửi tối đa 3 giây/lần mỗi hội thoại.
-- `POST /resolve {account, to}`: số điện thoại (`0…`, `+84…`, có dấu cách) → `findUser` → `{thread_id, name, avatar}` cho tính năng nhắn khách mới.
+- `POST /resolve {account, to, purpose?}`: số điện thoại (`0…`, `+84…`, có dấu cách) → uid qua **danh bạ Zalo** (bên dưới; chỉ gọi `findUser` khi chưa biết) → `{thread_id, name, avatar, source}` (`source`: `table` | `friends` | `zalo`) cho Gọi mới, nhắn khách mới, omi outreach. `purpose`: `interactive` (mặc định) | `outreach`. Lỗi là JSON `{code, error}`: 400 `invalid_phone`; 404 `no_zalo` (câu `Không tìm thấy…`); 429 `search_limited` / `budget_exhausted` kèm `reason` (`paused` | `gap` | `exhausted`) và `retry_after` (ms epoch); 502 lỗi Zalo khác (`code` thô) hay mạng (`code: null`). Trước đây lỗi có mã của Zalo (kể cả bị giới hạn) đều thành 404.
 - `POST /call/signal {account, path, params, with_imei}`: lệnh báo hiệu cuộc gọi cho `zalo-call` (omnichannel `docs/plan-zalo-call.md`). Bot mã hoá `params` bằng khoá phiên rồi gọi `GET <voice_call>/api/voicecall/<path>`, trả `{ok, data}` đã giải mã; `with_imei: true` thì thêm `imei` của phiên. Chỉ nhận `path` trong danh sách (`requestcall`, `request`, `ringring`, `answer`, `answerack`, `cancel`, `endcall`, `logendcall`, `conf`) và tài khoản đã bật gọi điện trên trang Tài khoản kênh (bot hỏi gateway `GET /v1/calls/accounts`, nhớ 30 giây; tài khoản khác trả 403, mặc định tắt hết). Lỗi Zalo trả 422, lỗi mạng 502. Cookie và khoá không rời bot: mở phiên Zalo thứ hai sẽ làm phiên này chết.
 - `POST /friend/accept {account, user_id}`: chấp nhận lời mời kết bạn của `user_id` bằng chính phiên của bot (`acceptFriendRequest`), không cần mở Zalo của tài khoản đó trên điện thoại. Dùng khi hai tài khoản mất kết bạn và Zalo từ chối cuộc gọi giữa người lạ (`status=7`). `user_id` sai dạng trả 400, Zalo từ chối 422, lỗi mạng 502.
-- `POST /friend/request {account, phone, message}` (omi outreach): kết bạn với khách theo số điện thoại. Bot tự đổi số về `84…` (không phụ thuộc ngôn ngữ phiên), `findUser`, xem `getFriendRequestStatus` rồi mới `sendFriendRequest(message, uid)`. Trả JSON `{status, ...}`:
+- `POST /friend/request {account, phone, message}` (omi outreach): kết bạn với khách theo số điện thoại. Bot tự đổi số về `84…` (không phụ thuộc ngôn ngữ phiên), đổi ra uid qua danh bạ Zalo (`purpose` mặc định `outreach`), xem `getFriendRequestStatus` rồi mới `sendFriendRequest(message, uid)`. Trả JSON `{status, ...}`:
   - 200 `{status: "friend" | "sent", uid, global_id, name, avatar}`: đã là bạn (`is_friend`, mã `225`, `222`), khách đã mời mình (`is_requesting`, bot chấp nhận luôn), hoặc đã gửi lời mời (kể cả `is_requested` từ trước). `uid` khác nhau theo tài khoản xem, `global_id` giống nhau.
   - 422 `{status: "invalid_phone", code?: 219}`; 404 `{status: "not_found"}` (số không có Zalo: zca-js nuốt mã `216`); 403 `{status: "blocked", code: 215}`.
+  - 429 `{status: "limited", code: "search_limited" | "budget_exhausted", reason, retry_after}`: chưa tìm số được (Zalo đang giới hạn, hết lượt trong ngày, chờ giãn cách); omi-api coi 429 là bị giới hạn.
   - 502 `{status: "error", code, error}`: lỗi Zalo khác giữ **mã thô** (`code`), lỗi mạng `code: null`. Tài khoản không chạy trên bot: 404 `{status: "error"}`. Log chỉ ghi số đã che.
-- `POST /friend/status {account, uid}` (omi outreach): chỉ xem quan hệ bạn bè với khách `uid` (`getFriendRequestStatus`), không gửi lời mời, không tra số. 200 `{status: "friend" | "requested" | "requesting" | "none", uid}`: đã là bạn, mình đã mời khách, khách đã mời mình, chưa gì. `uid` không phải 5-25 chữ số: 400 `{error}`. Tài khoản không chạy trên bot: 404 `{status: "error", code: null, error}`. Lỗi Zalo: 502 `{status: "error", code, error}` (mã thô, lỗi mạng `code: null`).
+- `POST /friend/status {account, uid}` (omi outreach, Gọi mới): kết quả nhớ 2 phút (`ZALO_FRIEND_STATUS_TTL_MS`), xoá ngay khi có sự kiện kết bạn hay bot vừa kết bạn / đồng ý / từ chối / thu hồi với người đó. Chỉ xem quan hệ bạn bè với khách `uid` (`getFriendRequestStatus`), không gửi lời mời, không tra số. 200 `{status: "friend" | "requested" | "requesting" | "none", uid}`: đã là bạn, mình đã mời khách, khách đã mời mình, chưa gì. `uid` không phải 5-25 chữ số: 400 `{error}`. Tài khoản không chạy trên bot: 404 `{status: "error", code: null, error}`. Lỗi Zalo: 502 `{status: "error", code, error}` (mã thô, lỗi mạng `code: null`).
 - `POST /reminder {account, thread_id, title, start_time, emoji?, repeat?}`: nhắc hẹn 1-1 với khách (`createReminder`, `start_time` là ms epoch, `repeat` 0 không lặp, 1 ngày, 2 tuần, 3 tháng) → 200 `{reminder_id}`; đầu vào sai 400 `{error}`; lỗi Zalo 502 `{code, error}` (mã thô, lỗi mạng `code: null`).
 - Thao tác theo hội thoại cho hộp thư (`actions.mjs`, cùng token, `{account, ...}`; đầu vào sai 400 `{error}`, tài khoản không chạy trên bot 404, lỗi Zalo 502 `{code, error}`):
   - `POST /friend/request-uid {uid, message?}`: kết bạn với khách đã biết uid (như `/friend/request` nhưng không tra số) → `{status: "friend" | "sent", action: "sent" | "accepted" | "none", uid}` (`action`: lần gọi này vừa gửi lời mời, vừa đồng ý lời mời của khách, hay không đổi gì vì đã là bạn / đã mời; `/friend/request` cũng trả trường này); khách chặn 403 `{status: "blocked"}`.
   - `POST /friend/requests`: lời mời đang chờ → `{received: [...], sent: [...]}` (mỗi mục `{uid, name, avatar, message, time}`, mới nhất trước). `received` lấy từ `getFriendRecommendations` (`recommType` 2), gồm cả lời mời đến lúc bot tắt.
-  - `POST /friends {refresh?}`: mọi bạn bè của tài khoản (`getAllFriends`) → `{friends: [{uid, name, avatar, phone}], cached_at}` (theo tên; bỏ tài khoản không còn dùng và người đã chặn; `phone` chỉ có khi người đó cho xem). Dùng lại kết quả trong 5 phút trừ khi `refresh: true`.
+  - `POST /friends {refresh?}`: mọi bạn bè của tài khoản (`getAllFriends`) → `{friends: [{uid, name, avatar, phone}], cached_at}` (theo tên; bỏ tài khoản không còn dùng và người đã chặn; `phone` chỉ có khi người đó cho xem). Dùng lại kết quả trong 5 phút (`ZALO_FRIENDS_CACHE_MS`); `refresh: true` chỉ tải lại thật khi lần tải trước đã qua 1 phút (`ZALO_FRIENDS_REFRESH_MS`), nhiều yêu cầu cùng lúc dùng chung một lần `getAllFriends`. Sự kiện kết bạn: bạn mới thì lần mở sau tải lại, huỷ kết bạn / chặn thì bỏ khỏi danh sách đang giữ. Số của bạn bè nạp vào danh bạ.
   - `POST /friend/reject {uid}` (từ chối lời mời khách gửi), `POST /friend/undo {uid}` (thu hồi lời mời đã gửi) → `{ok: true}`.
   - Sau khi bot tạo / sửa / xoá nhắc hẹn trong một thread, thông báo nhắc hẹn Zalo gửi lại cho chính tài khoản đó trong 2 phút (thẻ, "… đổi thời gian / xóa nhắc hẹn") bị bỏ qua: gateway đã ghi dòng `📅 …`. Thông báo của khách vẫn thành ghi chú.
   - `POST /reminder/list {thread_id}` → `{reminders: [{reminder_id, title, emoji, start_time, repeat, creator_uid, created_at}]}` (sớm nhất trước, cả nhắc hẹn khách tạo). `POST /reminder/edit {thread_id, reminder_id, title, start_time, emoji?, repeat?}`: Zalo ghi đè mọi trường, nên bot luôn gửi đủ (thiếu emoji thì ⏰). `POST /reminder/remove {thread_id, reminder_id}`.
   - `POST /seen {thread_id, is_group?}`: báo "đã xem" tin cuối của khách (bot nhớ nguyên tin, `sendSeenEvent`) → `{seen: true}`; chưa có tin nào từ lúc bot chạy thì `{seen: false}`. `POST /typing {thread_id, is_group?}`: báo "đang soạn tin".
-  - `POST /card {thread_id, user_id | phone, is_group?}`: gửi danh thiếp Zalo (`sendCard`) của uid (tên tra bằng `getUserInfo`) hoặc của số điện thoại (tra bằng `findUser`) → `{message_id, uid, name}`. `POST /link {thread_id, url, text?, is_group?}`: gửi link có xem trước (`sendLink`, chỉ http/https) → `{message_id}`. Bot nhớ `message_id` để tin vọng lại không thành ghi chú "chủ tài khoản tự gửi".
+  - `POST /card {thread_id, user_id | phone, is_group?}`: gửi danh thiếp Zalo (`sendCard`) của uid (tên tra bằng `getUserInfo`) hoặc của số điện thoại (đổi ra uid qua danh bạ Zalo, `purpose` mặc định `interactive`; chưa tìm số được thì 429 như `/resolve`) → `{message_id, uid, name}`. `POST /link {thread_id, url, text?, is_group?}`: gửi link có xem trước (`sendLink`, chỉ http/https) → `{message_id}`. Bot nhớ `message_id` để tin vọng lại không thành ghi chú "chủ tài khoản tự gửi".
 - Sự kiện điều khiển cuộc gọi (`act_type: "voip"`: `cancel`, `answer`, `answer_ack`, `end_call`...) hiện chỉ ghi một dòng log `[voip]` gồm id, trạng thái và tên khoá (không ghi địa chỉ relay, session). Phiên Web không bao giờ nhận lời mời gọi (thử 10/11/2026).
+
+### Danh bạ Zalo (directory.mjs)
+
+Mọi lần đổi số điện thoại ra uid (`/resolve`, `/friend/request`, `/card` theo số) đi qua danh bạ của tài khoản để không tốn lượt tìm số của Zalo (`findUser`) khi đã biết, và không vượt giới hạn khi phải tìm.
+
+- **Nguồn tra theo thứ tự**: bảng đã lưu → danh sách bạn bè đã tải (có số) → `findUser`. Thêm nguồn (vd. danh bạ chi nhánh) bằng `directory.use({name, lookup})`, mặc định chạy trước `findUser`. Hai lần tra cùng số cùng lúc chỉ gọi Zalo một lần.
+- **Bảng** theo tài khoản: số → `{state: found | not_found | invalid, uid, name, avatar}`. Nhớ số ra uid 90 ngày (`ZALO_DIRECTORY_FOUND_TTL_MS`), số không có Zalo 30 ngày (`ZALO_DIRECTORY_NOT_FOUND_TTL_MS`), số sai (mã 219) 30 ngày (`ZALO_DIRECTORY_INVALID_TTL_MS`); lỗi khác không nhớ. Tối đa `ZALO_DIRECTORY_MAX_ENTRIES` (50.000) mục, quá thì bỏ mục cũ nhất.
+- **Lượt tìm số** mỗi tài khoản, mỗi ngày (0h giờ Việt Nam, `ZALO_SEARCH_UTC_OFFSET_MINUTES`=420): tổng `ZALO_SEARCH_PER_DAY` (40), chia theo mục đích `purpose`:
+
+  | Mục đích | Lượt/ngày | Giãn cách | Chờ tối đa |
+  |---|---|---|---|
+  | `interactive` (nhân viên tra trên giao diện, mặc định) | `ZALO_SEARCH_INTERACTIVE_PER_DAY` 15 | `_GAP_MS` 3000 | `_WAIT_MS` 5000 |
+  | `outreach` (omi tự kết bạn / nhắc hẹn; omi-api đã tự giãn cách) | `ZALO_SEARCH_OUTREACH_PER_DAY` 25 | 0 | 0 |
+
+  Tới lượt trong khoảng "chờ tối đa" thì bot chờ rồi tìm; xa hơn thì trả 429 `reason: gap`. Hết lượt: 429 `budget_exhausted`, `retry_after` là 0h hôm sau. Mục đích mới: thêm một dòng ở `DEFAULT_PURPOSES`.
+- **Zalo báo giới hạn** (mã trong `ZALO_SEARCH_LIMIT_CODES`, hay thông báo có "limit", "quá nhiều", "too many", "giới hạn"): dừng mọi lần tìm số của tài khoản `ZALO_SEARCH_PAUSE_MS` (1 giờ), trả 429 `reason: paused`.
+- `POST /directory/budget {account}` → `{used, limit, remaining, purposes: {<mục đích>: {used, limit, remaining}}, paused_until, last_limit, resets_at}`.
+- Bảng và lượt đã dùng lưu ở `ZALO_DIRECTORY_FILE` (mặc định `<ZALO_ACCOUNTS_DIR>/../zalo-directory.json`, quyền 0600; ghi sau 5 giây và khi tắt bot), còn sau khi bot khởi động lại. Gỡ tài khoản thì xoá phần của tài khoản đó.
 
 ### Quản lý tài khoản (/accounts)
 
