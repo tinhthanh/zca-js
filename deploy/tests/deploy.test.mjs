@@ -23,6 +23,7 @@ import {
     reactionIcon,
     RecentMessages,
     summarize,
+    styledText,
     systemNoticeText,
     isRedundantNotice,
     tooLargeText,
@@ -503,6 +504,29 @@ test("systemNoticeText nhận ra thông báo hệ thống webchat dạng object"
     assert.equal(systemNoticeText(notice), "Bạn vừa kết bạn với An");
     assert.equal(systemNoticeText({ data: { msgType: "webchat", content: "chào" } }), null);
     assert.equal(systemNoticeText({ data: { msgType: "chat.photo", content: { title: "x" } } }), null);
+});
+
+test("tin chữ có định dạng (rtf) là tin khách, không phải thông báo hệ thống", () => {
+    const styled = {
+        data: {
+            msgType: "webchat",
+            content: {
+                title: "Chữ đậm và gạch chân",
+                description: "",
+                href: "",
+                action: "rtf",
+                params: JSON.stringify({ styles: [{ start: 0, len: 7, st: "b" }], ver: 0 }),
+            },
+        },
+    };
+    assert.equal(systemNoticeText(styled), null);
+    assert.equal(describeContent(styled), "Chữ đậm và gạch chân");
+    assert.equal(styledText(styled), "Chữ đậm và gạch chân");
+    // Chỉ có params.styles (không có action) vẫn nhận ra.
+    const noAction = { data: { msgType: "webchat", content: { title: "x", params: '{"styles":[]}' } } };
+    assert.equal(systemNoticeText(noAction), null);
+    // Thông báo hệ thống vẫn là thông báo.
+    assert.equal(styledText({ data: { msgType: "webchat", content: { title: "Bạn vừa kết bạn với An" } } }), null);
 });
 
 test("CatchUp chỉ nhận tin cũ mới hơn mốc đã lưu và không lặp tin sống", () => {
