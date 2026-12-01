@@ -101,10 +101,26 @@ export function pollDetailText(detail, action, voterId) {
     );
 }
 
+/**
+ * Tin chữ có định dạng (đậm, nghiêng, gạch chân, màu, cỡ chữ... từ nút "Định dạng tin nhắn"): msgType webchat như tin
+ * chữ thường nhưng content là object { title: chữ, action: "rtf", params: '{"styles":[...]}' }. Trả về chữ; null nếu
+ * không phải (thông báo hệ thống webchat cũng là object nhưng không có styles).
+ */
+export function styledText(message) {
+    const data = message.data || {};
+    const c = data.content;
+    if (data.msgType !== "webchat" || !c || typeof c !== "object" || typeof c.title !== "string") return null;
+    const params = parseJson(c.params) || {};
+    if (c.action !== "rtf" && !Array.isArray(params.styles)) return null;
+    return c.title;
+}
+
 export function describeContent(message) {
     const data = message.data || {};
     const content = data.content;
     if (typeof content === "string") return content;
+    const styled = styledText(message);
+    if (styled != null) return styled;
     const type = data.msgType || "attachment";
     const c = content && typeof content === "object" ? content : {};
     const params = parseJson(c.params) || {};
@@ -200,6 +216,8 @@ export function systemNoticeText(message) {
     const c = data.content;
     if (data.msgType === "chat.ecard") return ecardNotice(data);
     if (data.msgType !== "webchat" || !c || typeof c !== "object") return null;
+    // Tin khách gõ có định dạng: tin thật, không phải thông báo.
+    if (styledText(message) != null) return null;
     return [c.title, c.description].filter((v) => typeof v === "string" && v.trim()).join("\n") || null;
 }
 
