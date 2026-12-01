@@ -134,6 +134,12 @@ export function describeContent(message) {
                     card.qrCodeUrl && `Mã QR: ${card.qrCodeUrl}`,
                 );
             }
+            if (c.action === "recommened.link" && c.href && (c.title || "").includes(c.href)) {
+                // Khách gõ câu có link, Zalo gắn thẻ xem trước: title là câu khách gõ, description là tiêu đề trang
+                // (thử thật 01/12/2026). Câu của khách trước, rồi thẻ "🔗 tiêu đề trang" + URL (như Messenger).
+                const page = c.description || params.mediaTitle || params.src || c.href;
+                return joinLines(c.title, `🔗 ${page}`, c.href);
+            }
             return joinLines(
                 `🔗 ${c.title || c.href || "Liên kết"}`,
                 !(c.title || "").includes(c.href || "\u0000") && c.href,
@@ -179,6 +185,17 @@ export function describeContent(message) {
             return `[${type}]${parts.length ? " " + parts.join(" ") : ""}`;
         }
     }
+}
+
+/**
+ * Nhãn tin "Quan trọng" / "Khẩn cấp" (menu "Tùy chọn thêm" của Zalo): data.specialMsgType 1 / 2 (thử thật
+ * 01/12/2026: 1 = quan trọng). "" nếu tin thường.
+ */
+export function urgencyLabel(message) {
+    const kind = Number(message.data?.specialMsgType ?? message.data?.urgency) || 0;
+    if (kind === 1) return "❗ Quan trọng";
+    if (kind === 2) return "🚨 Khẩn cấp";
+    return "";
 }
 
 /** Thẻ chat.ecard luôn do Zalo tạo (nhắc hẹn, "đã đồng ý kết bạn"...): ghi chú, không phải tin khách. */

@@ -25,6 +25,7 @@ import {
     RecentMessages,
     summarize,
     systemNoticeText,
+    urgencyLabel,
     tooLargeText,
 } from "./content.mjs";
 import { handleCallSignal } from "./call.mjs";
@@ -530,7 +531,7 @@ export async function forwardMessage(account, api, message) {
             is_group: isGroup,
             ...(await threadFields(account, api, message, isGroup)),
             sender_name: message.data?.dName || "",
-            text,
+            text: joinText(urgencyLabel(message), text),
             message_id: String(message.data?.msgId || ""),
             attachments,
             quote: quoteText(

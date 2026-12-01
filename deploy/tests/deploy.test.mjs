@@ -25,6 +25,7 @@ import {
     summarize,
     styledText,
     systemNoticeText,
+    urgencyLabel,
     isRedundantNotice,
     tooLargeText,
     voipSummary,
@@ -320,7 +321,8 @@ test("describeContent hiển thị link, danh thiếp, bình chọn, vị trí, 
             },
         },
     };
-    assert.equal(describeContent(link), "🔗 Xem https://zalo.me\nMô tả"); // tiêu đề đã chứa URL: không lặp
+    // Câu khách gõ có URL (Zalo gắn thẻ xem trước): câu của khách, rồi thẻ "🔗 mô tả" + URL.
+    assert.equal(describeContent(link), "Xem https://zalo.me\n🔗 Mô tả\nhttps://zalo.me");
     const card = {
         data: {
             msgType: "chat.recommended",
@@ -504,6 +506,34 @@ test("systemNoticeText nhận ra thông báo hệ thống webchat dạng object"
     assert.equal(systemNoticeText(notice), "Bạn vừa kết bạn với An");
     assert.equal(systemNoticeText({ data: { msgType: "webchat", content: "chào" } }), null);
     assert.equal(systemNoticeText({ data: { msgType: "chat.photo", content: { title: "x" } } }), null);
+});
+
+test("link khách gõ kèm thẻ xem trước: câu của khách, rồi thẻ tiêu đề trang + URL (payload thật 01/12)", () => {
+    const link = {
+        data: {
+            msgType: "chat.recommended",
+            content: {
+                title: "[omi trace T5] xem https://vetgo.vn nhé",
+                description: "VetGo - Phần mềm quản lý phòng khám thú y",
+                href: "https://vetgo.vn",
+                action: "recommened.link",
+                params: JSON.stringify({ mediaTitle: "VetGo - Phần mềm quản lý phòng khám thú y", src: "vetgo.vn" }),
+            },
+        },
+    };
+    assert.equal(
+        describeContent(link),
+        "[omi trace T5] xem https://vetgo.vn nhé\n🔗 VetGo - Phần mềm quản lý phòng khám thú y\nhttps://vetgo.vn",
+    );
+    // Thẻ link không kèm câu của khách (title là tiêu đề trang) giữ như cũ.
+    const card = { data: { msgType: "chat.recommended", content: { title: "Bảng giá", href: "https://a.b", action: "recommened.link" } } };
+    assert.equal(describeContent(card), "🔗 Bảng giá\nhttps://a.b");
+});
+
+test("urgencyLabel: tin quan trọng / khẩn cấp theo specialMsgType", () => {
+    assert.equal(urgencyLabel({ data: { specialMsgType: 1 } }), "❗ Quan trọng");
+    assert.equal(urgencyLabel({ data: { specialMsgType: 2 } }), "🚨 Khẩn cấp");
+    assert.equal(urgencyLabel({ data: {} }), "");
 });
 
 test("tin chữ có định dạng (rtf) là tin khách, không phải thông báo hệ thống", () => {
