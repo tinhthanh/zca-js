@@ -17,6 +17,8 @@ import {
     groupSettingChanges,
     pollDetailText,
     pollIdOf,
+    quoteFallbackText,
+    quoteFields,
     quoteId,
     quoteText,
     reactionEmoji,
@@ -1082,16 +1084,53 @@ test("RecentMessages.forget bỏ đúng khoá của một tài khoản", () => {
 test("forgetAccount xoá tin của tài khoản đã gỡ khỏi recent-messages.json, giữ tài khoản khác", () => {
     const dir = tempDir();
     const file = path.join(dir, "recent-messages.json");
+    const quotableFile = path.join(dir, "quotable-messages.json");
     writePrivateJson(file, [
         ["acc2:11", { summary: "tin của acc2", sender: "Khách" }],
         ["shop1:22", { summary: "tin của shop1", sender: "Khách" }],
     ]);
-    restoreRecent(file);
-    forgetAccount("acc2", file);
+    writePrivateJson(quotableFile, [
+        ["acc2:11", { msgId: "11", content: "trích acc2" }],
+        ["shop1:22", { msgId: "22", content: "trích shop1" }],
+    ]);
+    restoreRecent(file, quotableFile);
+    forgetAccount("acc2", file, quotableFile);
     const saved = fs.readFileSync(file, "utf8");
     assert.ok(!saved.includes("tin của acc2"));
     assert.ok(saved.includes("tin của shop1"));
+    // Tin để trích dẫn được lưu cùng (bot khởi động lại vẫn trích dẫn được) và cũng bị quên.
+    const quotes = fs.readFileSync(quotableFile, "utf8");
+    assert.ok(!quotes.includes("trích acc2"));
+    assert.ok(quotes.includes("trích shop1"));
     fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("quoteFields giữ đúng trường zca-js cần để trích dẫn; quoteFallbackText khi không còn dữ liệu", () => {
+    const data = {
+        msgId: "8553603243260",
+        cliMsgId: "1764669",
+        uidFrom: "0",
+        msgType: "webchat",
+        content: "[omi own Z3]",
+        propertyExt: { color: 0 },
+        ts: "1764669",
+        ttl: 0,
+        dName: "Nguyen Van B",
+        quote: { msg: "x" },
+    };
+    assert.deepEqual(quoteFields(data), {
+        msgId: "8553603243260",
+        cliMsgId: "1764669",
+        uidFrom: "0",
+        msgType: "webchat",
+        content: "[omi own Z3]",
+        propertyExt: { color: 0 },
+        ts: "1764669",
+        ttl: 0,
+    });
+    assert.deepEqual(quoteFields(undefined), {});
+    assert.equal(quoteFallbackText("Dạ 8h", { summary: "Mai mở mấy giờ?" }), "↪ «Mai mở mấy giờ?»\nDạ 8h");
+    assert.equal(quoteFallbackText("Dạ 8h", undefined), "Dạ 8h");
 });
 
 test("removeTrace đóng và xoá file trace của tài khoản", () => {
