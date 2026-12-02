@@ -307,6 +307,17 @@ export function quoteText(message, remembered = () => "") {
     return quote.fromD ? `${quote.fromD}: ${body}` : body;
 }
 
+/**
+ * Mã Zalo của tin được trả lời (globalMsgId, cùng loại với message_id bot gửi gateway): gateway nối tin trả lời với
+ * đúng tin gốc trong Libredesk, giao diện bấm trích dẫn là tới tin đó, trích ảnh thì hiện đúng ảnh. "" khi không có.
+ */
+export function quoteId(message) {
+    const quote = message.data?.quote;
+    if (!quote || typeof quote !== "object") return "";
+    const id = quote.globalMsgId ?? "";
+    return id === "" || id === 0 || id === "0" ? "" : String(id);
+}
+
 export function reactionEmoji(icon) {
     return REACTION_EMOJI[icon] || icon || "❓";
 }
