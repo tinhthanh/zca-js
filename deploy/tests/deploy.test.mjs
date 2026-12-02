@@ -17,6 +17,7 @@ import {
     groupSettingChanges,
     pollDetailText,
     pollIdOf,
+    quoteId,
     quoteText,
     reactionEmoji,
     reactionText,
@@ -421,6 +422,12 @@ test("quoteText, reactionEmoji và groupEventText", () => {
     );
     assert.equal(quoteText(bare), "");
     assert.equal(quoteText({ data: {} }), "");
+    // Mã tin được trích: gateway nối tin trả lời với đúng tin gốc.
+    assert.equal(quoteId(quoted), "42");
+    assert.equal(quoteId({ data: { quote: { globalMsgId: "7712345678901" } } }), "7712345678901");
+    assert.equal(quoteId({ data: { quote: { globalMsgId: 0 } } }), "");
+    assert.equal(quoteId({ data: {} }), "");
+    assert.equal(quoteId({ data: { quote: "x" } }), "");
     assert.equal(reactionEmoji("/-heart"), "❤️");
     assert.equal(reactionEmoji("/-unknown"), "/-unknown");
     assert.equal(groupEventText({ type: "update", data: { groupName: "Nhóm mới" } }), "Nhóm đổi tên thành «Nhóm mới»");
@@ -526,7 +533,12 @@ test("link khách gõ kèm thẻ xem trước: câu của khách, rồi thẻ ti
         "[omi trace T5] xem https://vetgo.vn nhé\n🔗 VetGo - Phần mềm quản lý phòng khám thú y\nhttps://vetgo.vn",
     );
     // Thẻ link không kèm câu của khách (title là tiêu đề trang) giữ như cũ.
-    const card = { data: { msgType: "chat.recommended", content: { title: "Bảng giá", href: "https://a.b", action: "recommened.link" } } };
+    const card = {
+        data: {
+            msgType: "chat.recommended",
+            content: { title: "Bảng giá", href: "https://a.b", action: "recommened.link" },
+        },
+    };
     assert.equal(describeContent(card), "🔗 Bảng giá\nhttps://a.b");
 });
 

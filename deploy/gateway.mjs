@@ -18,6 +18,7 @@ import {
     groupEventText,
     pollDetailText,
     pollIdOf,
+    quoteId,
     quoteText,
     reactionEmoji,
     reactionIcon,
@@ -484,6 +485,11 @@ async function postEvent(account, threadId, isGroup, kind, senderName, text, mes
     }
 }
 
+/** Tóm tắt bot đã nhớ của tin được trích (Zalo không gửi chữ của tin ảnh / video trong quote). */
+function rememberedQuote(account, q) {
+    return (recent.get(`${account}:${q.globalMsgId}`) || recent.get(`${account}:${q.cliMsgId}`))?.summary || "";
+}
+
 /** Chuyển một tin sang gateway: tin khách thành inbound, tin chủ tài khoản thành ghi chú. */
 export async function forwardMessage(account, api, message) {
     rememberMessage(account, message);
@@ -508,6 +514,8 @@ export async function forwardMessage(account, api, message) {
         // Ghi chú không có chú thích: nhãn theo loại tin Zalo (GIF, hình vẽ...), gateway chỉ biết MIME.
         const text = collected.text.trim() || !attachments.length ? collected.text : summarize(message);
         if (text.trim() || attachments.length) {
+            // Chủ tài khoản trả lời trích dẫn từ điện thoại: ghi chú có dòng ↪ và nối với tin gốc như tin khách.
+            const quote = quoteText(message, (q) => rememberedQuote(account, q));
             await postEvent(
                 account,
                 message.threadId,
@@ -517,6 +525,7 @@ export async function forwardMessage(account, api, message) {
                 text,
                 message.data?.msgId,
                 attachments,
+                quote ? { quote, quote_id: quoteId(message) } : {},
             );
         }
         return;
@@ -534,12 +543,8 @@ export async function forwardMessage(account, api, message) {
             text: joinText(urgencyLabel(message), text),
             message_id: String(message.data?.msgId || ""),
             attachments,
-            quote: quoteText(
-                message,
-                (q) =>
-                    (recent.get(`${account}:${q.globalMsgId}`) || recent.get(`${account}:${q.cliMsgId}`))?.summary ||
-                    "",
-            ),
+            quote: quoteText(message, (q) => rememberedQuote(account, q)),
+            quote_id: quoteId(message),
         });
     } catch (error) {
         log(account, "gateway", `❌ Không chuyển được tin tới gateway: ${error.message}`);
