@@ -18,6 +18,8 @@ import {
     groupEventText,
     pollDetailText,
     pollIdOf,
+    quoteFallbackText,
+    quoteFields,
     quoteId,
     quoteText,
     reactionEmoji,
@@ -93,9 +95,11 @@ const RECENT_SAVE_MS = 5_000;
 let recentSaveTimer = null;
 let recentDirty = false;
 const botSent = new RecentMessages(2048); // `${account}:${msgId}` của tin bot gửi qua /send
-// `${account}:${msgId}` -> dữ liệu tin gốc: zca-js cần nguyên tin để gửi trích dẫn
-// khi nhân viên trả lời trích dẫn (gateway gửi reply_to = msgId).
+// `${account}:${msgId}` -> dữ liệu tin gốc (quoteFields): zca-js cần để gửi trích dẫn khi nhân viên trả
+// lời trích dẫn (gateway gửi reply_to = msgId). Lưu xuống file cùng `recent`: bot khởi động lại (deploy) vẫn
+// trích dẫn được tin cũ.
 const quotable = new RecentMessages(2048);
+const QUOTABLE_FILE = process.env.ZALO_QUOTABLE_FILE || path.join(ACCOUNTS_DIR, "..", "quotable-messages.json");
 // `${account}:${msgId}` -> {msgId, cliMsgId} của tin bot gửi (từ tin tự nghe thấy):
 // thu hồi (undo) cần cả cliMsgId mà sendMessage không trả về.
 const sentEchoes = new RecentMessages(2048);
@@ -204,23 +208,22 @@ export function unregisterAccount(account) {
 }
 
 /**
- * Quên mọi thứ bot nhớ về một tài khoản vừa gỡ: tóm tắt tin (cả trong recent-messages.json, ghi
- * ngay), tin để trích dẫn, tin bot đã gửi hay thu hồi, hồ sơ, cài đặt nhóm.
+ * Quên mọi thứ bot nhớ về một tài khoản vừa gỡ: tóm tắt tin và tin để trích dẫn (cả trong
+ * recent-messages.json, quotable-messages.json, ghi ngay), tin bot đã gửi hay thu hồi, hồ sơ, cài đặt nhóm.
  */
-export function forgetAccount(account, file = RECENT_FILE) {
+export function forgetAccount(account, file = RECENT_FILE, quotableFile = QUOTABLE_FILE) {
     const prefix = `${account}:`;
     apis.delete(account);
     for (const map of [profiles, groupSettings, lastTyping]) {
         for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
     }
-    for (const store of [botSent, quotable, sentEchoes, botRecalled, lastInbound, botReminderActs])
-        store.forget(prefix);
+    for (const store of [botSent, sentEchoes, botRecalled, lastInbound, botReminderActs]) store.forget(prefix);
     directory.forget(account);
     flushDirectory();
     pendingEchoes = pendingEchoes.filter((p) => p.account !== account);
-    if (recent.forget(prefix) > 0) {
+    if (recent.forget(prefix) + quotable.forget(prefix) > 0) {
         recentDirty = true;
-        flushRecent(file);
+        flushRecent(file, quotableFile);
     }
 }
 
@@ -402,23 +405,29 @@ async function collect(account, api, message) {
     return { text, attachments };
 }
 
-/** Nạp `recent` đã lưu (gọi một lần lúc bot khởi động). */
-export function restoreRecent(file = RECENT_FILE) {
-    try {
-        recent.restore(JSON.parse(fs.readFileSync(file, "utf8")));
-    } catch {
-        // Chưa có hoặc hỏng: bắt đầu trống.
+/** Nạp `recent` và `quotable` đã lưu (gọi một lần lúc bot khởi động). */
+export function restoreRecent(file = RECENT_FILE, quotableFile = QUOTABLE_FILE) {
+    for (const [store, path_] of [
+        [recent, file],
+        [quotable, quotableFile],
+    ]) {
+        try {
+            store.restore(JSON.parse(fs.readFileSync(path_, "utf8")));
+        } catch {
+            // Chưa có hoặc hỏng: bắt đầu trống.
+        }
     }
 }
 
 /** Ghi `recent` xuống file nếu có thay đổi chưa ghi (gọi định kỳ và khi tắt bot). */
-export function flushRecent(file = RECENT_FILE) {
+export function flushRecent(file = RECENT_FILE, quotableFile = QUOTABLE_FILE) {
     clearTimeout(recentSaveTimer);
     recentSaveTimer = null;
     if (!recentDirty) return;
     recentDirty = false;
     try {
         writePrivateJson(file, recent.entries());
+        writePrivateJson(quotableFile, quotable.entries());
     } catch (error) {
         log("", "gateway", `Không lưu được bộ nhớ tin gần đây: ${error.message}`);
     }
@@ -440,7 +449,7 @@ function rememberMessage(account, message) {
         cliMsgId: d.cliMsgId ? String(d.cliMsgId) : "",
     });
     scheduleRecentSave();
-    if (d.msgId) quotable.remember([`${account}:${d.msgId}`], d);
+    if (d.msgId) quotable.remember([`${account}:${d.msgId}`], quoteFields(d));
 }
 
 /** Nội dung gửi: kèm trích dẫn tin gốc nếu còn nhớ (chỉ tin chữ; tin có tệp gửi như cũ). */
@@ -901,7 +910,7 @@ async function handleSend(req, res) {
         return reply(res, 400, "invalid json");
     }
     const { account, thread_id: threadId, is_group: isGroup, message_id: messageId } = payload;
-    const text = typeof payload.text === "string" ? payload.text : "";
+    let text = typeof payload.text === "string" ? payload.text : "";
     // Audio thành tin thoại Zalo (sendVoice), mp4 thành tin video (sendVideo); tệp khác gửi kèm như cũ.
     const {
         voices,
@@ -914,6 +923,11 @@ async function handleSend(req, res) {
         return reply(res, 400, "invalid payload");
     }
     if (rememberReply(messageId)) return reply(res, 200, "duplicate");
+    const quote = payload.reply_to ? quotable.get(`${account}:${payload.reply_to}`) : undefined;
+    // Không còn dữ liệu để gửi trích dẫn thật (tin quá cũ): gateway đã bỏ dòng trích dẫn khỏi chữ, thêm lại
+    // bằng tóm tắt đã nhớ để khách vẫn biết đang trả lời tin nào.
+    if (payload.reply_to && !quote && text.trim())
+        text = quoteFallbackText(text, recent.get(`${account}:${payload.reply_to}`));
     const echo = {
         account,
         threadId: String(threadId),
@@ -923,7 +937,6 @@ async function handleSend(req, res) {
     };
     pendingEchoes.push(echo);
     try {
-        const quote = payload.reply_to ? quotable.get(`${account}:${payload.reply_to}`) : undefined;
         const type = isGroup ? ThreadType.Group : ThreadType.User;
         const ids = [];
         if (text.trim() || attachments.length) {

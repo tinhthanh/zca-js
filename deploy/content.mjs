@@ -443,6 +443,21 @@ export function friendEventInfo(event, ownId) {
 }
 
 /** LRU nhỏ nhớ tin gần đây theo khoá (account + cliMsgId/msgId). */
+/** Trường zca-js cần để gửi trích dẫn một tin (sendMessage `quote`): lưu gọn xuống file thay cho nguyên tin. */
+const QUOTE_FIELDS = ["msgId", "cliMsgId", "uidFrom", "msgType", "content", "propertyExt", "ts", "ttl"];
+
+export function quoteFields(data) {
+    const out = {};
+    for (const key of QUOTE_FIELDS) if (data?.[key] !== undefined) out[key] = data[key];
+    return out;
+}
+
+/** Dòng trích dẫn bằng chữ khi bot không còn dữ liệu để gửi trích dẫn thật (chỉ còn tóm tắt đã nhớ). */
+export function quoteFallbackText(text, remembered) {
+    const summary = String(remembered?.summary || "").trim();
+    return summary ? `↪ «${summary}»\n${text}` : text;
+}
+
 export class RecentMessages {
     constructor(max = 4096) {
         this.max = max;
