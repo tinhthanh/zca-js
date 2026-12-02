@@ -29,6 +29,7 @@ import {
     styledText,
     systemNoticeText,
     urgencyLabel,
+    forwardedLabel,
     isRedundantNotice,
     tooLargeText,
     voipSummary,
@@ -2177,4 +2178,16 @@ test("danh thiếp theo số đi qua danh bạ: giới hạn thì 429, không g�
     assert.equal(ok.status, 200);
     assert.equal(ok.body.uid, "888999");
     assert.equal(findCount(api), 0);
+});
+
+test("forwardedLabel: tin chuyển tiếp (reference.type 3, trace shop1 02/12) có dòng nhãn", () => {
+    const forwarded = {
+        data: {
+            content: "[omi long L1] ...",
+            reference: { type: 3, data: '{"logSrcType":1,"fwLvl":1,"id":"c2d8a94471c8a32c4c1129048ce0084d"}' },
+        },
+    };
+    assert.equal(forwardedLabel(forwarded), "🔁 Tin được chuyển tiếp");
+    assert.equal(forwardedLabel({ data: { content: "x" } }), "");
+    assert.equal(forwardedLabel({ data: { reference: { type: 1 } } }), "");
 });

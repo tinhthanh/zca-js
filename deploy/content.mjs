@@ -198,6 +198,16 @@ export function urgencyLabel(message) {
     return "";
 }
 
+/**
+ * Tin khách chuyển tiếp từ cuộc trò chuyện khác (Zalo ghi `data.reference.type` 3, kèm fwLvl): dòng nhãn đầu tin để
+ * nhân viên biết đây không phải lời khách tự viết; giao diện VetGo vẽ thành nhãn "Đã chuyển tiếp".
+ */
+export const FORWARDED_LABEL = "🔁 Tin được chuyển tiếp";
+
+export function forwardedLabel(message) {
+    return Number(message.data?.reference?.type) === 3 ? FORWARDED_LABEL : "";
+}
+
 /** Thẻ chat.ecard luôn do Zalo tạo (nhắc hẹn, "đã đồng ý kết bạn"...): ghi chú, không phải tin khách. */
 function ecardNotice(data) {
     const c = data.content && typeof data.content === "object" ? data.content : {};
