@@ -2860,3 +2860,16 @@ test("accountRoutes history-import: kiểm tra days/scope, chỉ khi đang chạ
     await new Promise((r) => setTimeout(r, 10));
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("convertThread: tin nhóm gửi kèm ảnh thành viên, tin 1-1 và tin của mình thì không", () => {
+    const messages = [
+        { msgId: "1", cliMsgId: "c1", uidFrom: "222", ts: 1, msgType: 0, content: "chào" },
+        { msgId: "2", cliMsgId: "c2", uidFrom: "111", ts: 2, msgType: 0, content: "dạ" },
+    ];
+    const opts = { ownId: "111", nameOf: () => "Lan", avatarOf: (uid) => (uid === "222" ? "https://ava/222" : "") };
+    const group = convertThread({ threadId: "g1", type: 1, messages }, { ...opts, isGroup: true }).messages;
+    assert.equal(group[0].sender_avatar, "https://ava/222");
+    assert.equal(group[1].sender_avatar, undefined);
+    const user = convertThread({ threadId: "222", type: 0, messages }, opts).messages;
+    assert.equal(user[0].sender_avatar, undefined);
+});

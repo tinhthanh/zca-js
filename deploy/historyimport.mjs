@@ -221,7 +221,7 @@ export function selectThreads(conversations, scope = "user") {
  * Các tin của một hội thoại theo hợp đồng /v1/history, cũ trước. `ownId`: uid của tài khoản (from_me);
  * `nameOf(uid)`: tên đã tra. Trả {messages, skipped: {loại: số}}.
  */
-export function convertThread(conversation, { ownId, nameOf = () => "" }) {
+export function convertThread(conversation, { ownId, nameOf = () => "", avatarOf = () => "", isGroup = false }) {
     const own = String(ownId || "");
     const skipped = {};
     const byId = new Map(); // msgId / cliMsgId -> tóm tắt, cho trích dẫn
@@ -250,6 +250,9 @@ export function convertThread(conversation, { ownId, nameOf = () => "" }) {
             text: joinLines(forwarded, converted.text),
             files: converted.files,
         };
+        // Nhóm: ảnh của người gửi (thành viên), gateway nhớ như tin trực tiếp (sender_avatar của /v1/inbound).
+        const avatar = isGroup && !out.from_me && uid ? avatarOf(uid) : "";
+        if (avatar) out.sender_avatar = avatar;
         const q = m.meta?.quote;
         if (q && typeof q === "object") {
             const body =
@@ -431,11 +434,12 @@ export class HistoryImport {
                 const groupIds = threads.filter((t) => Number(t.type) === GROUP).map((t) => String(t.threadId));
                 const profiles = await resolveProfiles(api, [...userIds], groupIds);
                 const nameOf = (uid) => profiles.get(`u:${uid}`)?.name || "";
+                const avatarOf = (uid) => profiles.get(`u:${uid}`)?.avatar || "";
 
                 for (const t of threads) {
                     const threadId = String(t.threadId);
                     const isGroup = Number(t.type) === GROUP;
-                    const converted = convertThread(t, { ownId, nameOf });
+                    const converted = convertThread(t, { ownId, nameOf, avatarOf, isGroup });
                     for (const [kind, n] of Object.entries(converted.skipped))
                         summary.skipped_by_kind[kind] = (summary.skipped_by_kind[kind] || 0) + n;
                     const profile = profiles.get(`${isGroup ? "g" : "u"}:${threadId}`) || {};

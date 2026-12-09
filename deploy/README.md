@@ -122,7 +122,7 @@ Khi bật gateway, server HTTP của bot (cùng `GATEWAY_TOKEN` với `/send`) c
   "thread": {"thread_id": "<uid hoặc id nhóm>", "is_group": false, "name": "<tên>", "avatar": "<https hoặc rỗng>"},
   "messages": [
     {"id": "<msgId hoặc cli:<cliMsgId>>", "ts": 1764124235287, "from_me": false, "sender_id": "<uid>",
-     "sender_name": "<tên; Chủ tài khoản khi from_me>", "kind": "text|photo|file|sticker|link|call|contact|other",
+     "sender_name": "<tên; Chủ tài khoản khi from_me>", "sender_avatar": "<ảnh thành viên, chỉ tin nhóm>", "kind": "text|photo|file|sticker|link|call|contact|other",
      "text": "<chữ, rỗng với ảnh/tệp không chú thích>", "files": [{"url": "https://...", "name": "", "mime": ""}],
      "quote": {"text": "<chữ tin được trích>", "sender_name": "<người viết>"}}
   ]
