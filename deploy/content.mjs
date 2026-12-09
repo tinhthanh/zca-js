@@ -62,7 +62,7 @@ export function findCoordinates(content) {
 }
 
 /** Nhật ký cuộc gọi (chat.recommended, action recommened.misscall/...): params có callId, duration (giây), calltype. */
-function callText(action, params) {
+export function callText(action, params) {
     const kind = Number(params.calltype) === 1 ? "video" : "thoại";
     if (String(action || "").includes("misscall")) return `📞 Cuộc gọi ${kind} nhỡ`;
     const seconds = Number(params.duration) || 0;

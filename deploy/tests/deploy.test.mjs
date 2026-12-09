@@ -20,6 +20,18 @@ import {
 } from "../common.mjs";
 import { summarizeSync } from "../syncprobe.mjs";
 import {
+    chunk,
+    convertContent,
+    convertThread,
+    GATEWAY_TOO_OLD,
+    historyMessageId,
+    HistoryImport,
+    jsonText,
+    postHistory,
+    resolveProfiles,
+    selectThreads,
+} from "../historyimport.mjs";
+import {
     findCoordinates,
     formatBytes,
     friendEventInfo,
@@ -2370,5 +2382,481 @@ test("accountRoutes history-probe: chạy trên phiên của bot, một lần m�
     const done = JSON.parse((await call("GET", "/accounts/shop/history-probe")).body);
     assert.equal(done.status, "done");
     assert.equal(done.result.messages.total, 1);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// --- Nhập lịch sử (historyimport.mjs) ---
+
+const attach = (a) => ({ attachs: [a], mentions: [] });
+const synced = (msgType, extra = {}) => ({
+    msgId: "9001",
+    cliMsgId: "77",
+    uidFrom: "222",
+    ts: 1000,
+    msgType,
+    content: "",
+    ...extra,
+});
+
+test("convertContent: mỗi msgType đo được thành kind + chữ + tệp theo hợp đồng /v1/history", () => {
+    const cdn = "https://f21-zpc.zdn.vn/jpg/123/abc.jpg";
+    const cases = [
+        ["0 chữ", synced(0, { content: "Chào shop" }), { kind: "text", text: "Chào shop", files: [] }],
+        [
+            "0 chữ định dạng (rtf, chữ ở title)",
+            synced(0, { meta: attach({ action: "rtf", title: "Đậm", params: '{"styles":[]}' }) }),
+            { kind: "text", text: "Đậm", files: [] },
+        ],
+        [
+            "0 content JSON",
+            synced(0, { content: '{"title":"Tiêu đề","x":1}' }),
+            { kind: "text", text: "Tiêu đề", files: [] },
+        ],
+        [
+            "4 ảnh",
+            synced(4, { meta: attach({ href: cdn, thumb: cdn }) }),
+            { kind: "photo", text: "", files: [{ url: cdn, name: "abc.jpg", mime: "" }] },
+        ],
+        [
+            "4 ảnh có chú thích",
+            synced(4, { meta: attach({ href: cdn, title: "Bé mèo" }) }),
+            { kind: "photo", text: "Bé mèo", files: [{ url: cdn, name: "abc.jpg", mime: "" }] },
+        ],
+        ["4 ảnh không link", synced(4, { meta: attach({ thumb: "x" }) }), { kind: "photo", text: "🖼️ Ảnh", files: [] }],
+        [
+            "12 cuộc gọi",
+            synced(12, { meta: attach({ action: "recommened.calltime", params: '{"duration":65,"calltype":0}' }) }),
+            { kind: "call", text: "📞 Cuộc gọi thoại · 1:05", files: [] },
+        ],
+        [
+            "12 gọi nhỡ",
+            synced(12, { meta: attach({ action: "recommened.misscall", params: '{"calltype":1}' }) }),
+            { kind: "call", text: "📞 Cuộc gọi video nhỡ", files: [] },
+        ],
+        [
+            "12 link",
+            synced(12, { meta: attach({ action: "recommened.link", title: "Trang A", href: "https://a.vn" }) }),
+            { kind: "link", text: "🔗 Trang A\nhttps://a.vn", files: [] },
+        ],
+        [
+            "12 danh thiếp",
+            synced(12, { meta: attach({ action: "recommened.user", title: "Bác sĩ B" }) }),
+            { kind: "contact", text: "👤 Danh thiếp: Bác sĩ B", files: [] },
+        ],
+        [
+            "22 xem trước link",
+            synced(22, {
+                meta: attach({
+                    action: "recommened.link",
+                    title: "Xem https://b.vn",
+                    href: "https://b.vn",
+                    description: "Trang B",
+                }),
+            }),
+            { kind: "link", text: "Xem https://b.vn\n🔗 Trang B\nhttps://b.vn", files: [] },
+        ],
+        [
+            "10 sticker",
+            synced(10, { meta: attach({ catId: 1, id: 2 }) }),
+            { kind: "sticker", text: "🧩 Sticker", files: [] },
+        ],
+        [
+            "24 thẻ ngân hàng",
+            synced(24, { meta: attach({ action: "zinstant.bankcard" }) }),
+            { kind: "other", text: "💳 Thẻ ngân hàng", files: [] },
+        ],
+        ["36 chữ", synced(36, { content: "abc" }), { kind: "other", text: "abc", files: [] }],
+        ["36 rỗng", synced(36), { kind: "other", text: "[Tin chưa hỗ trợ]", files: [] }],
+        ["36 JSON lạ", synced(36, { content: '{"a":1}' }), { kind: "other", text: "[Tin chưa hỗ trợ]", files: [] }],
+        [
+            "19 file",
+            synced(19, { meta: attach({ title: "Hoá đơn.pdf", href: "https://f.zdn.vn/x/abc" }) }),
+            {
+                kind: "file",
+                text: "",
+                files: [{ url: "https://f.zdn.vn/x/abc", name: "Hoá đơn.pdf", mime: "application/pdf" }],
+            },
+        ],
+        [
+            "3 video",
+            synced(3, {
+                meta: attach({ href: "https://v.zdn.vn/v.mp4", thumb: "https://t", params: '{"duration":5000}' }),
+            }),
+            {
+                kind: "file",
+                text: "🎬 Video · 0:05",
+                files: [{ url: "https://v.zdn.vn/v.mp4", name: "v.mp4", mime: "video/mp4" }],
+            },
+        ],
+        [
+            "3 tin thoại",
+            synced(3, { meta: attach({ href: "https://a.zdn.vn/voice.aac" }) }),
+            {
+                kind: "file",
+                text: "",
+                files: [{ url: "https://a.zdn.vn/voice.aac", name: "voice.aac", mime: "audio/aac" }],
+            },
+        ],
+        [
+            "20 bình chọn / nhắc hẹn",
+            synced(20, { content: '{"title":"Đi khám?","x":[1]}' }),
+            { kind: "other", text: "Đi khám?", files: [] },
+        ],
+        ["20 rỗng", synced(20), { kind: "other", text: "📊 Bình chọn / nhắc hẹn", files: [] }],
+        [
+            "23 GIF",
+            synced(23, { meta: attach({ action: "recommend.gif", href: "https://g.zdn.vn/a.gif" }) }),
+            { kind: "photo", text: "", files: [{ url: "https://g.zdn.vn/a.gif", name: "a.gif", mime: "" }] },
+        ],
+    ];
+    for (const [label, message, expected] of cases) assert.deepEqual(convertContent(message), expected, label);
+    assert.deepEqual(convertContent(synced(15, { content: '{"title":"l.a.header"}' })), { skip: "system" });
+    // Không bao giờ trả nguyên JSON.
+    assert.equal(jsonText('{"msg":"Xin chào","k":{"a":1}}'), "Xin chào");
+    assert.equal(jsonText("không phải json"), "");
+});
+
+test("historyMessageId: msgId, hoặc cli:<cliMsgId> khi msgId là 0/rỗng", () => {
+    assert.equal(historyMessageId({ msgId: "123", cliMsgId: "9" }), "123");
+    assert.equal(historyMessageId({ msgId: "0", cliMsgId: "9" }), "cli:9");
+    assert.equal(historyMessageId({ msgId: "", cliMsgId: "9" }), "cli:9");
+    assert.equal(historyMessageId({ msgId: "0", cliMsgId: "0" }), "");
+});
+
+test("convertThread: cũ trước, from_me theo uid của tài khoản, tên người gửi, trích dẫn, tin bỏ qua", () => {
+    const conversation = {
+        threadId: "222",
+        type: 0,
+        messages: [
+            synced(0, {
+                msgId: "3",
+                cliMsgId: "c3",
+                uidFrom: "111",
+                ts: 300,
+                content: "Dạ có ạ",
+                meta: {
+                    attachs: [],
+                    mentions: [],
+                    quote: { msg: "", globalMsgId: "2", cliMsgId: "c2", ownerId: "222", fromD: "", attach: "x" },
+                },
+            }),
+            synced(4, {
+                msgId: "2",
+                cliMsgId: "c2",
+                uidFrom: "222",
+                ts: 200,
+                meta: attach({ href: "https://p.zdn.vn/a.jpg" }),
+            }),
+            synced(0, {
+                msgId: "0",
+                cliMsgId: "c1",
+                uidFrom: "222",
+                ts: 100,
+                content: "Shop ơi",
+                meta: { attachs: [], mentions: [], reference: { type: 3, data: "" } },
+            }),
+            synced(15, { msgId: "4", ts: 400 }),
+            synced(0, { msgId: "0", cliMsgId: "0", ts: 500, content: "không id" }),
+            synced(0, { msgId: "6", ts: 600, content: "" }),
+        ],
+    };
+    const { messages, skipped } = convertThread(conversation, {
+        ownId: "111",
+        nameOf: (uid) => ({ 222: "Khách A" })[uid],
+    });
+    assert.deepEqual(skipped, { system: 1, no_id: 1, empty: 1 });
+    assert.deepEqual(
+        messages.map((m) => [m.id, m.ts, m.from_me, m.sender_id, m.sender_name, m.kind]),
+        [
+            ["cli:c1", 100, false, "222", "Khách A", "text"],
+            ["2", 200, false, "222", "Khách A", "photo"],
+            ["3", 300, true, "111", "Chủ tài khoản", "text"],
+        ],
+    );
+    assert.equal(messages[0].text, "🔁 Tin được chuyển tiếp\nShop ơi");
+    assert.equal(messages[0].quote, undefined);
+    // Zalo không gửi chữ của tin ảnh được trích: lấy tóm tắt của tin gốc trong cùng hội thoại.
+    assert.deepEqual(messages[2].quote, { text: "🖼️ Ảnh", sender_name: "Khách A" });
+});
+
+test("selectThreads: scope user chỉ 1-1; all thêm nhóm; bỏ hội thoại không rõ id và rỗng", () => {
+    const m = [synced(0, { content: "x" })];
+    const conversations = [
+        { threadId: "1", type: 0, messages: m },
+        { threadId: "2", type: 1, messages: m },
+        { threadId: null, type: 0, messages: m },
+        { threadId: "3", type: 0, messages: [] },
+    ];
+    const user = selectThreads(conversations, "user");
+    assert.deepEqual(
+        user.threads.map((t) => t.threadId),
+        ["1"],
+    );
+    assert.deepEqual(user.skipped, { unresolved: 1, group: 1, empty: 1 });
+    const all = selectThreads(conversations, "all");
+    assert.deepEqual(
+        all.threads.map((t) => t.threadId),
+        ["1", "2"],
+    );
+    assert.deepEqual(all.skipped, { unresolved: 1, group: 0, empty: 1 });
+    assert.deepEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+});
+
+test("resolveProfiles: getUserInfo / getGroupInfo theo lô 50, lỗi thì bỏ qua", async () => {
+    const calls = [];
+    const api = {
+        getUserInfo: async (ids) => {
+            calls.push(ids.length);
+            if (calls.length === 2) throw new Error("zalo");
+            return {
+                changed_profiles: Object.fromEntries(
+                    ids.map((id) => [`${id}_0`, { displayName: `N${id}`, avatar: `https://a/${id}` }]),
+                ),
+            };
+        },
+        getGroupInfo: async (ids) => ({ gridInfoMap: { [ids[0]]: { name: "Nhóm", fullAvt: "https://g" } } }),
+    };
+    const ids = Array.from({ length: 60 }, (_, i) => String(1000 + i));
+    const profiles = await resolveProfiles(api, ids, ["g1"]);
+    assert.deepEqual(calls, [50, 10]);
+    assert.deepEqual(profiles.get("u:1000"), { name: "N1000", avatar: "https://a/1000" });
+    assert.equal(profiles.get("u:1055"), undefined);
+    assert.deepEqual(profiles.get("g:g1"), { name: "Nhóm", avatar: "https://g" });
+});
+
+test("postHistory: Bearer token, thử lại mạng lỗi / 5xx, không thử lại 4xx, 404 là gateway cũ", async () => {
+    const replies = (list) => {
+        const seen = [];
+        const fetchImpl = async (url, init) => {
+            seen.push({ url, init });
+            const next = list.shift();
+            if (next instanceof Error) throw next;
+            return new Response(JSON.stringify(next.body), { status: next.status });
+        };
+        return { seen, fetchImpl };
+    };
+    const opts = { url: "http://gw", token: "t0k", delays: [1, 1], sleep: async () => {} };
+    let r = replies([
+        new Error("ECONNRESET"),
+        { status: 503, body: {} },
+        { status: 200, body: { imported: 2, skipped: 1 } },
+    ]);
+    assert.deepEqual(await postHistory({ a: 1 }, { ...opts, fetchImpl: r.fetchImpl }), { imported: 2, skipped: 1 });
+    assert.equal(r.seen.length, 3);
+    assert.equal(r.seen[0].url, "http://gw/v1/history");
+    assert.equal(r.seen[0].init.headers.authorization, "Bearer t0k");
+    assert.deepEqual(JSON.parse(r.seen[0].init.body), { a: 1 });
+    r = replies([{ status: 400, body: { error: "thread_id thiếu" } }]);
+    await assert.rejects(
+        postHistory({}, { ...opts, fetchImpl: r.fetchImpl }),
+        (e) => e.status === 400 && !e.fatal && /thread_id thiếu/.test(e.message),
+    );
+    assert.equal(r.seen.length, 1);
+    r = replies([{ status: 404, body: {} }]);
+    await assert.rejects(
+        postHistory({}, { ...opts, fetchImpl: r.fetchImpl }),
+        (e) => e.fatal && e.message === GATEWAY_TOO_OLD,
+    );
+    r = replies([
+        { status: 500, body: {} },
+        { status: 500, body: {} },
+        { status: 500, body: {} },
+    ]);
+    await assert.rejects(postHistory({}, { ...opts, fetchImpl: r.fetchImpl }), (e) => e.status === 500);
+    assert.equal(r.seen.length, 3);
+});
+
+const fakeSyncApi = (conversations, extra = {}) => ({
+    getOwnId: () => "111",
+    syncMessages: async (opts) => {
+        opts.onProgress?.({ type: "device_status", status: 1 });
+        opts.onProgress?.({ type: "messages", conversations: 1, totalConversations: 1, messages: 1 });
+        return { conversations, errors: [{ partition: "p", code: 5 }] };
+    },
+    getUserInfo: async (ids) => ({
+        changed_profiles: Object.fromEntries(
+            ids.map((id) => [id, { displayName: `Khách ${id}`, avatar: `https://av/${id}` }]),
+        ),
+    }),
+    getGroupInfo: async () => ({ gridInfoMap: {} }),
+    ...extra,
+});
+
+test("HistoryImport: chia hội thoại dài thành lô 300 tin cũ trước, payload đúng hợp đồng, tổng kết không có nội dung", async () => {
+    const long = Array.from({ length: 650 }, (_, i) =>
+        synced(0, {
+            msgId: String(10_000 + i),
+            uidFrom: i % 2 ? "111" : "222",
+            ts: 2_000_000 - i,
+            content: `bí mật ${i}`,
+        }),
+    );
+    const conversations = [
+        { threadId: "222", type: 0, messages: long },
+        {
+            threadId: "333",
+            type: 0,
+            messages: [synced(15), synced(0, { msgId: "5", uidFrom: "333", content: "bí mật" })],
+        },
+        { threadId: "g9", type: 1, messages: [synced(0, { content: "nhóm" })] },
+    ];
+    const posts = [];
+    const run = new HistoryImport();
+    await run.start(
+        fakeSyncApi(conversations),
+        { account: "vetgo-test.thanh", days: 3, scope: "user" },
+        {
+            post: async (body) => {
+                posts.push(body);
+                return { imported: body.messages.length - 1, skipped: 1 };
+            },
+        },
+    );
+    assert.equal(run.status, "done");
+    assert.deepEqual(
+        posts.map((p) => [p.thread.thread_id, p.messages.length]),
+        [
+            ["222", 300],
+            ["222", 300],
+            ["222", 50],
+            ["333", 1],
+        ],
+    );
+    const first = posts[0];
+    assert.equal(first.channel, "zalo");
+    assert.equal(first.account, "vetgo-test.thanh");
+    assert.deepEqual(first.thread, { thread_id: "222", is_group: false, name: "Khách 222", avatar: "https://av/222" });
+    const all = posts.filter((p) => p.thread.thread_id === "222").flatMap((p) => p.messages);
+    assert.ok(
+        all.every((m, i) => i === 0 || all[i - 1].ts <= m.ts),
+        "cũ trước, qua các lô",
+    );
+    assert.equal(all[0].id, "10649");
+    assert.deepEqual(all[0], {
+        id: "10649",
+        ts: 2_000_000 - 649,
+        from_me: true,
+        sender_id: "111",
+        sender_name: "Chủ tài khoản",
+        kind: "text",
+        text: "bí mật 649",
+        files: [],
+    });
+    assert.equal(all[1].from_me, false);
+    const s = run.summary;
+    assert.equal(s.days, 3);
+    assert.equal(s.threads_total, 2);
+    assert.equal(s.threads_sent, 2);
+    assert.equal(s.messages_sent, 651);
+    assert.equal(s.imported, 647);
+    assert.equal(s.skipped, 4);
+    assert.deepEqual(s.threads_skipped, { unresolved: 0, group: 1, empty: 0 });
+    assert.deepEqual(s.skipped_by_kind, { system: 1 });
+    assert.deepEqual(s.sync_errors, [5]);
+    assert.deepEqual(run.progress, { type: "sending", threads_done: 2, threads_total: 2, messages_sent: 651 });
+    assert.ok(!JSON.stringify(run.toJSON()).includes("bí mật"));
+});
+
+test("HistoryImport: scope all gửi cả nhóm kèm tên nhóm; lỗi một hội thoại không dừng, 404 thì dừng hẳn", async () => {
+    const conversations = [
+        { threadId: "222", type: 0, messages: [synced(0, { content: "a" })] },
+        { threadId: "g9", type: 1, messages: [synced(0, { msgId: "8", uidFrom: "444", content: "b" })] },
+    ];
+    const api = fakeSyncApi(conversations, {
+        getGroupInfo: async () => ({ gridInfoMap: { g9: { name: "Nhóm 9", avt: "https://g9" } } }),
+    });
+    const posts = [];
+    const run = new HistoryImport();
+    const failing = Object.assign(new Error("gateway HTTP 400"), { status: 400, fatal: false });
+    await run.start(
+        api,
+        { account: "shop", scope: "all" },
+        {
+            post: async (body) => {
+                posts.push(body);
+                if (body.thread.thread_id === "222") throw failing;
+                return { imported: 1, skipped: 0 };
+            },
+        },
+    );
+    assert.equal(run.status, "done");
+    assert.equal(run.summary.days, 14);
+    assert.deepEqual(posts[1].thread, { thread_id: "g9", is_group: true, name: "Nhóm 9", avatar: "https://g9" });
+    assert.equal(posts[1].messages[0].sender_name, "Khách 444");
+    assert.equal(run.summary.threads_sent, 1);
+    assert.deepEqual(run.summary.errors, [{ thread_id: "222", error: "gateway HTTP 400" }]);
+
+    const stop = new HistoryImport();
+    let count = 0;
+    await stop.start(
+        api,
+        { account: "shop", scope: "all" },
+        {
+            post: async () => {
+                count++;
+                throw Object.assign(new Error(GATEWAY_TOO_OLD), { status: 404, fatal: true });
+            },
+        },
+    );
+    assert.equal(stop.status, "error");
+    assert.equal(stop.error, GATEWAY_TOO_OLD);
+    assert.equal(count, 1);
+});
+
+test("accountRoutes history-import: kiểm tra days/scope, chỉ khi đang chạy, một lần mỗi lúc, không cùng history-probe", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-import-"));
+    let finish;
+    let syncOpts;
+    const fakeApi = {
+        getOwnId: () => "111",
+        getUserInfo: async () => ({ changed_profiles: {} }),
+        syncMessages: (opts) => {
+            syncOpts = opts;
+            opts.onProgress?.({ type: "device_status", status: 1 });
+            return new Promise((resolve) => (finish = () => resolve({ conversations: [], errors: [] })));
+        },
+    };
+    let running = false;
+    const manager = { list: () => [], api: () => (running ? fakeApi : null) };
+    const handle = accountRoutes(manager, { accountsDir: dir });
+    const call = async (method, url) => {
+        const res = {
+            status: 0,
+            body: "",
+            writeHead(s) {
+                this.status = s;
+            },
+            end(b = "") {
+                this.body = b;
+            },
+        };
+        await handle({ method, url }, res, (r, s, b) => r.writeHead(s) || r.end(b));
+        return res;
+    };
+    assert.equal(JSON.parse((await call("GET", "/accounts/shop/history-import")).body).status, "idle");
+    assert.equal((await call("POST", "/accounts/shop/history-import")).status, 409); // chưa chạy
+    running = true;
+    for (const q of ["days=0", "days=91", "days=abc", "days=2.5", "scope=group"]) {
+        assert.equal((await call("POST", `/accounts/shop/history-import?${q}`)).status, 400, q);
+    }
+    const before = Date.now();
+    const started = await call("POST", "/accounts/shop/history-import?days=30&scope=user");
+    assert.equal(started.status, 202);
+    assert.equal(JSON.parse(started.body).status, "waiting_phone");
+    assert.ok(Math.abs(syncOpts.from - (before - 30 * 86_400_000)) < 5_000);
+    assert.equal((await call("POST", "/accounts/shop/history-import")).status, 409); // đang chạy
+    assert.equal((await call("POST", "/accounts/shop/history-probe")).status, 409); // cùng phiên syncMessages
+    finish();
+    await new Promise((r) => setTimeout(r, 10));
+    const done = JSON.parse((await call("GET", "/accounts/shop/history-import")).body);
+    assert.equal(done.status, "done");
+    assert.equal(done.summary.scope, "user");
+    assert.equal(done.summary.threads_total, 0);
+    // Probe đang chạy thì không nhập.
+    const probing = await call("POST", "/accounts/shop/history-probe");
+    assert.equal(probing.status, 202);
+    assert.equal((await call("POST", "/accounts/shop/history-import")).status, 409);
+    finish();
+    await new Promise((r) => setTimeout(r, 10));
     fs.rmSync(dir, { recursive: true, force: true });
 });

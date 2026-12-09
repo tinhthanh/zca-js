@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { LoginQRCallbackEventType } from "../dist/apis/loginQR.js";
 import { Zalo } from "../dist/index.js";
+import { HISTORY_DEFAULT_DAYS, HISTORY_MAX_DAYS, HistoryImport } from "./historyimport.mjs";
 import { SyncProbe } from "./syncprobe.mjs";
 import {
     ACCOUNTS_DIR,
@@ -132,6 +133,12 @@ export function accountRoutes(
         if (!probes.has(name)) probes.set(name, new SyncProbe());
         return probes.get(name);
     };
+    /** Nhập lịch sử vào omi của từng tài khoản (historyimport.mjs). */
+    const imports = new Map();
+    const importFor = (name) => {
+        if (!imports.has(name)) imports.set(name, new HistoryImport());
+        return imports.get(name);
+    };
 
     function sessionFor(name) {
         const s = sessions.get(name);
@@ -247,12 +254,37 @@ export function accountRoutes(
             const probe = probeFor(name);
             if (!api) reply(res, 409, "account not running");
             else if (probe.busy) json(409, probe.toJSON());
+            else if (importFor(name).busy) reply(res, 409, "history-import running");
             else {
                 probe.start(api, Number(url.searchParams.get("days")) || 14, (message) => log(name, "sync", message));
                 json(202, probe.toJSON());
             }
         } else if (action === "history-probe" && req.method === "GET") {
             json(200, probeFor(name).toJSON());
+        } else if (action === "history-import" && req.method === "POST") {
+            // Đồng bộ tin cũ trên phiên của bot rồi gửi gateway POST /v1/history. Một lần mỗi lúc, không chạy cùng
+            // history-probe (cùng dùng syncMessages của phiên).
+            const api = manager.api?.(name);
+            const run = importFor(name);
+            const rawDays = url.searchParams.get("days");
+            const days = rawDays === null || rawDays === "" ? HISTORY_DEFAULT_DAYS : Number(rawDays);
+            const scope = url.searchParams.get("scope") || "user";
+            if (!Number.isInteger(days) || days < 1 || days > HISTORY_MAX_DAYS)
+                reply(res, 400, `days must be 1..${HISTORY_MAX_DAYS}`);
+            else if (scope !== "user" && scope !== "all") reply(res, 400, "scope must be user or all");
+            else if (!api) reply(res, 409, "account not running");
+            else if (run.busy) json(409, run.toJSON());
+            else if (probeFor(name).busy) reply(res, 409, "history-probe running");
+            else {
+                void run.start(
+                    api,
+                    { account: name, days, scope },
+                    { log: (message) => log(name, "history", message) },
+                );
+                json(202, run.toJSON());
+            }
+        } else if (action === "history-import" && req.method === "GET") {
+            json(200, importFor(name).toJSON());
         } else if (action === "restart" && req.method === "POST") {
             if (!manager.list().some((a) => a.name === name)) reply(res, 404, "unknown account");
             else {
