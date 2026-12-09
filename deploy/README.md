@@ -99,7 +99,7 @@ Khi bật gateway, server HTTP của bot (cùng `GATEWAY_TOKEN` với `/send`) c
 | Route | Việc |
 |---|---|
 | `GET /accounts` | Danh sách tài khoản: `name`, `state` (`starting`, `running`, `retrying`, `dropped`, `stopped`), `profile` (`uid`, `displayName`, `avatar`), `error` (lỗi gần nhất: `session_expired` khi Zalo từ chối credentials, cần quét QR lại; `connection` cho lỗi khác; hết phiên thì `message` kèm "Nguyên nhân: …" và mã lỗi Zalo), `history` (lịch sử kết nối, mới nhất trước: `at`, `kind` `connected`/`manual`/`network`/`disconnected`/`platform`/`session_expired`, `message`, `count`/`last_at`; mã đóng 1006 = mạng, 3000 = kết nối trùng Zalo Web/PC, 3003 = Zalo ngắt; watchdog cắt socket im lặng ghi `network`; lưu `<tài khoản>/history.json` 0600, tối đa 30 mốc), phiên đăng nhập đang có |
-| `POST /accounts/<tên>/login` | Bắt đầu đăng nhập QR ngay trong bot (tối đa `MAX_QR` mã) |
+| `POST /accounts/<tên>/login` | Bắt đầu đăng nhập QR ngay trong bot (tối đa `MAX_QR` mã). Một tài khoản chỉ một Zalo: uid gắn trong `<tài khoản>/owner.json` (ghi lần đầu tài khoản chạy được); quét bằng Zalo khác thì `error`, giữ credentials cũ. Đổi Zalo thì gỡ rồi thêm lại |
 | `GET /accounts/<tên>/login` | Trạng thái: `qr` (kèm ảnh `data:image/png`), `scanned`, `confirming`, `success`, `error` |
 | `POST /accounts/<tên>/restart` | Kết nối lại |
 | `DELETE /accounts/<tên>` | Dừng và xoá thư mục tài khoản, cùng tin đã nhớ của tài khoản trong `recent-messages.json` và file trace. Đăng nhập QR đang chờ mà quét xong sau đó thì bị bỏ, không tạo lại tài khoản |

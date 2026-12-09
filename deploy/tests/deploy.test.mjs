@@ -8,7 +8,16 @@ import { test } from "node:test";
 import { LoginQRCallbackEventType } from "../../dist/apis/loginQR.js";
 import { FriendEventType, ThreadType, ZaloApiError } from "../../dist/index.js";
 
-import { discoverAccounts, isValidCredentials, onlyAccount, readCredentials, writePrivateJson } from "../common.mjs";
+import {
+    discoverAccounts,
+    isValidCredentials,
+    onlyAccount,
+    readCredentials,
+    readOwner,
+    rememberOwner,
+    writePrivateJson,
+    wrongOwnerMessage,
+} from "../common.mjs";
 import {
     findCoordinates,
     formatBytes,
@@ -741,6 +750,69 @@ test("accountRoutes: danh sách, đăng nhập QR lưu credentials rồi chạy 
     assert.deepEqual(calls, [["restart", "new1"]]);
     assert.equal((await call("DELETE", "/accounts/new1")).status, 204);
     assert.equal(fs.existsSync(path.join(dir, "new1")), false);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("accountRoutes: quét QR bằng tài khoản Zalo khác tài khoản đã gắn thì không lưu", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-acc-"));
+    const calls = [];
+    const manager = {
+        list: () => [{ name: "shop", state: "dropped", profile: { uid: "111", displayName: "Chi nhánh 1" } }],
+        restart: async (name) => calls.push(["restart", name]),
+    };
+    const scanned = { uid: "222" };
+    const fakeZalo = () => ({
+        loginQR: async () => ({
+            getOwnId: () => scanned.uid,
+            getContext: () => ({
+                cookie: { toJSON: () => ({ cookies: [{ key: "new" }] }) },
+                imei: "i",
+                userAgent: "u",
+            }),
+        }),
+    });
+    const credentials = path.join(dir, "shop", "credentials.json");
+    writePrivateJson(credentials, { cookie: [{ key: "old" }], imei: "i", userAgent: "u" });
+    rememberOwner(path.join(dir, "shop"), "111");
+    const handle = accountRoutes(manager, { createZalo: fakeZalo, accountsDir: dir });
+    const login = async () => {
+        const res = { status: 0, body: "", writeHead() {}, end() {} };
+        await handle({ method: "POST", url: "/accounts/shop/login" }, res, () => {});
+        await new Promise((r) => setTimeout(r, 20));
+        const out = {
+            body: "",
+            writeHead() {},
+            end(body) {
+                this.body = body;
+            },
+        };
+        await handle({ method: "GET", url: "/accounts/shop/login" }, out, () => {});
+        return JSON.parse(out.body);
+    };
+
+    const refused = await login();
+    assert.equal(refused.status, "error");
+    assert.match(refused.message, /«Chi nhánh 1» \(uid 111\).*uid 222/);
+    assert.equal(readCredentials(credentials).cookie[0].key, "old");
+    assert.deepEqual(calls, []);
+
+    scanned.uid = "111";
+    const ok = await login();
+    assert.equal(ok.status, "success");
+    assert.equal(readCredentials(credentials).cookie[0].key, "new");
+    assert.deepEqual(calls, [["restart", "shop"]]);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("rememberOwner: chỉ gắn lần đầu; chưa gắn thì nhận mọi tài khoản", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-owner-"));
+    assert.equal(readOwner(dir), "");
+    assert.equal(wrongOwnerMessage(dir, "5"), "");
+    rememberOwner(dir, 5);
+    rememberOwner(dir, "6");
+    assert.equal(readOwner(dir), "5");
+    assert.equal(wrongOwnerMessage(dir, "5"), "");
+    assert.match(wrongOwnerMessage(dir, "6"), /uid 5.*uid 6/);
     fs.rmSync(dir, { recursive: true, force: true });
 });
 
