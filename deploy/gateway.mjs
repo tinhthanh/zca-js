@@ -235,8 +235,33 @@ async function threadFields(account, api, message, isGroup) {
     return {
         thread_name: isGroup ? profile.name : message.data?.dName || profile.name,
         thread_avatar: profile.avatar,
+        // Nhóm chưa có ảnh riêng: ảnh vài thành viên để gateway ghép thành ảnh nhóm như app Zalo.
+        ...(isGroup && profile.parts?.length ? { thread_avatar_parts: profile.parts } : {}),
         sender_avatar: sender.avatar,
     };
+}
+
+/** Số ảnh thành viên tối đa để ghép ảnh nhóm (lưới 2x2 như app Zalo). */
+export const GROUP_AVATAR_PARTS = 4;
+
+/**
+ * Nhóm không có ảnh riêng (`fullAvt`/`avt` rỗng): tối đa 4 ảnh thành viên (`currentMems[].avatar`, https) để gateway
+ * ghép. Bỏ chính tài khoản (`ownId`), ưu tiên thành viên còn hoạt động (`accountStatus` 0), giữ thứ tự Zalo trả.
+ * Nhóm có ảnh riêng thì [].
+ */
+export function groupAvatarParts(info, ownId = "") {
+    if (!info || info.fullAvt || info.avt || !Array.isArray(info.currentMems)) return [];
+    const own = String(ownId || "");
+    const members = info.currentMems.filter(
+        (m) => m && /^https:\/\//.test(m.avatar || "") && !(own && String(m.id) === own),
+    );
+    const active = (m) => !Number(m.accountStatus);
+    const parts = [];
+    for (const m of [...members.filter(active), ...members.filter((m) => !active(m))]) {
+        if (!parts.includes(m.avatar)) parts.push(m.avatar);
+        if (parts.length >= GROUP_AVATAR_PARTS) break;
+    }
+    return parts;
 }
 
 /** Tên và avatar của hội thoại: nhóm thì của nhóm, 1-1 thì của người gửi. Lỗi tra cứu không chặn tin. */
@@ -252,6 +277,8 @@ async function threadProfile(account, api, message, isGroup) {
         if (isGroup) {
             const info = (await api.getGroupInfo(id))?.gridInfoMap?.[id];
             found = { name: info?.name || "", avatar: info?.fullAvt || info?.avt || "" };
+            const parts = groupAvatarParts(info, api.getOwnId?.());
+            if (parts.length) found.parts = parts;
             if (info?.setting) groupSettings.set(`${account}:${id}`, info.setting);
         } else {
             const changed = (await api.getUserInfo(id))?.changed_profiles || {};
@@ -262,7 +289,7 @@ async function threadProfile(account, api, message, isGroup) {
         // Giữ chỗ để không tra lại liên tục khi API lỗi.
     }
     profiles.set(key, { ...found, at: Date.now() });
-    return { name: found.name || fallback.name, avatar: found.avatar };
+    return { ...found, name: found.name || fallback.name };
 }
 
 function withExtension(name, contentType) {

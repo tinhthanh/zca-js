@@ -119,7 +119,8 @@ Khi bật gateway, server HTTP của bot (cùng `GATEWAY_TOKEN` với `/send`) c
 {
   "channel": "zalo",
   "account": "vetgo-test.thanh",
-  "thread": {"thread_id": "<uid hoặc id nhóm>", "is_group": false, "name": "<tên>", "avatar": "<https hoặc rỗng>"},
+  "thread": {"thread_id": "<uid hoặc id nhóm>", "is_group": false, "name": "<tên>", "avatar": "<https hoặc rỗng>",
+             "avatar_parts": ["<ảnh thành viên, chỉ nhóm chưa có ảnh riêng, tối đa 4>"]},
   "messages": [
     {"id": "<msgId hoặc cli:<cliMsgId>>", "ts": 1764124235287, "from_me": false, "sender_id": "<uid>",
      "sender_name": "<tên; Chủ tài khoản khi from_me>", "sender_avatar": "<ảnh thành viên, chỉ tin nhóm>", "kind": "text|photo|file|sticker|link|call|contact|other",
@@ -144,7 +145,7 @@ Gateway trả 200 `{"imported": N, "skipped": M}`, lỗi `{"error": "..."}`. `qu
 -   Link (`chat.recommended`/`recommened.link`), danh thiếp (`recommened.user`), bình chọn (`group.poll`), vị trí (`chat.location.new`), việc cần làm (`chat.todo`): chữ có biểu tượng. Bình chọn tra thêm `getPollDetail`: tạo thì kèm các phương án, bỏ phiếu thì kèm phương án người đó chọn và số phiếu hiện tại (lỗi tra cứu thì chỉ còn câu hỏi).
 -   Trích dẫn (`data.quote`): gửi kèm trường `quote` = `Tên: nội dung`.
 -   Video (`chat.video.msg`): tải file mp4 kèm dòng `🎬 Video · m:ss` (thời lượng trong `params`); chú thích (`title`) giữ lại. Giao diện Libredesk đã vá (`omnichannel/libredesk-ui`) phát video ngay trong khung chat.
--   Avatar: `thread_avatar` là `fullAvt`/`avt` của nhóm (`getGroupInfo`) hoặc `avatar` của người (`getUserInfo`), nhớ 6 giờ; tin nhóm gửi thêm `sender_avatar` của người gửi.
+-   Avatar: `thread_avatar` là `fullAvt`/`avt` của nhóm (`getGroupInfo`) hoặc `avatar` của người (`getUserInfo`), nhớ 6 giờ; tin nhóm gửi thêm `sender_avatar` của người gửi. Nhóm chưa có ảnh riêng (`fullAvt`/`avt` rỗng): `thread_avatar` rỗng và thêm `thread_avatar_parts` (tối đa 4 `avatar` https của `currentMems`, bỏ chính tài khoản, ưu tiên thành viên còn hoạt động, theo thứ tự Zalo trả) để gateway ghép thành ảnh lưới như app Zalo; nhập lịch sử gửi như vậy trong `thread.avatar_parts`.
 -   `undo`, `reaction`, `group_event`: gửi `POST /v1/event`, thành ghi chú nội bộ; nội dung tin bị thu hồi/được thả cảm xúc lấy từ bộ nhớ khoảng 4096 tin gần nhất của mọi tài khoản (khoá `tài khoản:cliMsgId`), lưu vào `ZALO_RECENT_FILE` (mặc định `/data/recent-messages.json`, quyền 0600) nên còn sau khi khởi động lại. Reaction ghi tên người thả (tra `getUserInfo` theo `uidFrom` vì sự kiện thường không có `dName`), tin được thả kèm người gửi trong nhóm, tệp hiện gọn (`🖼️ Ảnh`, `📎 tên tệp`, `🎬 Video`); bỏ cảm xúc thành "Bỏ cảm xúc". Sự kiện còn gửi `target_ids` (gMsgID, cMsgID), `reactor_id` (uidFrom, `self` cho chủ tài khoản) và `reaction` (emoji, rỗng khi bỏ) để gateway gắn cảm xúc lên đúng tin trong Libredesk; khi đó không có ghi chú.
 -   `group_event` còn ghi: đổi cài đặt nhóm (so với lần trước bot thấy: `Khoá tạo bình chọn: bật`), đổi ảnh nhóm, xin vào nhóm, tham gia/từ chối nhắc hẹn; đổi tên/ảnh nhóm xoá cache để tin sau cập nhật tên/avatar. Ghi chú, nhắc hẹn, ghim ghi chú không ghi vì Zalo đã gửi tin hệ thống `webchat` (thành `ℹ️ Thông báo`).
 -   Thẻ `chat.ecard` luôn do Zalo tạo nên thành ghi chú, không phải tin khách: thẻ tạo nhắc hẹn thành một ghi chú (tiêu đề, ngày giờ, `Người tạo`) và tin `webchat` "… tạo nhắc hẹn mới …" trùng với nó bị bỏ; thẻ đã kết bạn thành `🤝 X đã trở thành bạn bè`.

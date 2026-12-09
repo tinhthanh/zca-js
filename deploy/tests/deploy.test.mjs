@@ -114,6 +114,8 @@ import {
     rememberReminderAct,
     cachedFriends,
     FRIENDS_CACHE_MS,
+    forwardMessage,
+    groupAvatarParts,
 } from "../gateway.mjs";
 import {
     directoryConfig,
@@ -2624,6 +2626,84 @@ test("resolveProfiles: getUserInfo / getGroupInfo theo lô 50, lỗi thì bỏ q
     assert.deepEqual(profiles.get("g:g1"), { name: "Nhóm", avatar: "https://g" });
 });
 
+test("groupAvatarParts: nhóm chưa có ảnh lấy tối đa 4 ảnh thành viên, bỏ chính mình, ưu tiên còn hoạt động", () => {
+    const mem = (id, avatar, accountStatus = 0) => ({ id, avatar, avatar_25: `${avatar}/25`, accountStatus });
+    const currentMems = [
+        mem("111", "https://own"),
+        mem("1", "https://a1"),
+        mem("2", ""),
+        mem("3", "http://insecure"),
+        mem("4", "https://a4", 1),
+        mem("5", "https://a5"),
+        mem("6", "https://a1"),
+        mem("7", "https://a7"),
+        mem("8", "https://a8"),
+    ];
+    assert.deepEqual(groupAvatarParts({ currentMems }, "111"), [
+        "https://a1",
+        "https://a5",
+        "https://a7",
+        "https://a8",
+    ]);
+    assert.deepEqual(groupAvatarParts({ currentMems: currentMems.slice(0, 5) }, "111"), ["https://a1", "https://a4"]);
+    assert.deepEqual(groupAvatarParts({ currentMems: currentMems.slice(0, 2) }), ["https://own", "https://a1"]);
+    assert.deepEqual(groupAvatarParts({ avt: "https://g", currentMems }), []);
+    assert.deepEqual(groupAvatarParts({ fullAvt: "https://g", currentMems }), []);
+    assert.deepEqual(groupAvatarParts({}), []);
+    assert.deepEqual(groupAvatarParts(undefined), []);
+});
+
+test("forwardMessage: nhóm chưa có ảnh gửi thread_avatar_parts, nhóm có ảnh thì không, cache như cũ", async () => {
+    const posted = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).endsWith("/v1/inbound")) posted.push(JSON.parse(init.body));
+        return { ok: true };
+    };
+    let groupCalls = 0;
+    const api = {
+        getOwnId: () => "111",
+        getGroupInfo: async (id) => {
+            groupCalls++;
+            const currentMems = [
+                { id: "111", avatar: "https://own" },
+                { id: "5", avatar: "https://m5" },
+                { id: "6", avatar: "https://m6" },
+            ];
+            return {
+                gridInfoMap: { [id]: { name: `Nhóm ${id}`, avt: id === "gPic" ? "https://pic" : "", currentMems } },
+            };
+        },
+        getUserInfo: async () => ({ changed_profiles: { 5: { displayName: "An", avatar: "https://m5" } } }),
+    };
+    const message = (threadId, msgId) => ({
+        type: ThreadType.Group,
+        threadId,
+        isSelf: false,
+        data: { msgId, uidFrom: "5", dName: "An", msgType: "webchat", content: "xin chào" },
+    });
+    try {
+        await forwardMessage("avatar-parts-test", api, message("gNoPic", "901"));
+        await forwardMessage("avatar-parts-test", api, message("gNoPic", "902"));
+        await forwardMessage("avatar-parts-test", api, message("gPic", "903"));
+    } finally {
+        globalThis.fetch = realFetch;
+    }
+    assert.equal(posted.length, 3);
+    assert.equal(posted[0].thread_avatar, "");
+    assert.deepEqual(posted[0].thread_avatar_parts, ["https://m5", "https://m6"]);
+    assert.equal(posted[0].sender_avatar, "https://m5");
+    assert.deepEqual(posted[1].thread_avatar_parts, ["https://m5", "https://m6"]);
+    assert.equal(groupCalls, 2, "tin thứ hai dùng cache hồ sơ nhóm");
+    assert.equal(posted[2].thread_avatar, "https://pic");
+    assert.equal("thread_avatar_parts" in posted[2], false);
+    forgetAccount(
+        "avatar-parts-test",
+        path.join(os.tmpdir(), "parts-recent.json"),
+        path.join(os.tmpdir(), "parts-q.json"),
+    );
+});
+
 test("postHistory: Bearer token, thử lại mạng lỗi / 5xx, không thử lại 4xx, 404 là gateway cũ", async () => {
     const replies = (list) => {
         const seen = [];
@@ -2680,6 +2760,42 @@ const fakeSyncApi = (conversations, extra = {}) => ({
     }),
     getGroupInfo: async () => ({ gridInfoMap: {} }),
     ...extra,
+});
+
+test("resolveProfiles / HistoryImport: nhóm chưa có ảnh gửi thread.avatar_parts", async () => {
+    const currentMems = [
+        { id: "111", avatar: "https://own" },
+        { id: "444", avatar: "https://m444" },
+    ];
+    const api = fakeSyncApi(
+        [{ threadId: "g7", type: 1, messages: [synced(0, { msgId: "8", uidFrom: "444", content: "b" })] }],
+        {
+            getGroupInfo: async () => ({
+                gridInfoMap: {
+                    g7: { name: "Nhóm 7", avt: "", currentMems },
+                    g8: { name: "Nhóm 8", fullAvt: "https://g8", currentMems },
+                },
+            }),
+        },
+    );
+    const profiles = await resolveProfiles(api, [], ["g7", "g8"], "111");
+    assert.deepEqual(profiles.get("g:g7"), { name: "Nhóm 7", avatar: "", parts: ["https://m444"] });
+    assert.deepEqual(profiles.get("g:g8"), { name: "Nhóm 8", avatar: "https://g8" });
+    const posts = [];
+    const run = new HistoryImport();
+    await run.start(
+        api,
+        { account: "shop", scope: "all" },
+        { post: async (body) => (posts.push(body), { imported: 1, skipped: 0 }) },
+    );
+    assert.equal(run.status, "done");
+    assert.deepEqual(posts[0].thread, {
+        thread_id: "g7",
+        is_group: true,
+        name: "Nhóm 7",
+        avatar: "",
+        avatar_parts: ["https://m444"],
+    });
 });
 
 test("HistoryImport: chia hội thoại dài thành lô 300 tin cũ trước, payload đúng hợp đồng, tổng kết không có nội dung", async () => {

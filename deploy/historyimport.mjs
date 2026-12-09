@@ -2,7 +2,7 @@
 // phiên thứ hai sẽ đá phiên của bot, D37), đổi từng tin sang dạng chung rồi gửi gateway POST /v1/history, mỗi hội
 // thoại một (hoặc vài) request. Chủ tài khoản phải bấm xác nhận trong app Zalo. Trạng thái và log không có nội dung tin.
 import { callText, describeContent, FORWARDED_LABEL } from "./content.mjs";
-import { videoText } from "./gateway.mjs";
+import { groupAvatarParts, videoText } from "./gateway.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const HISTORY_MAX_DAYS = 90;
@@ -276,9 +276,10 @@ export function chunk(list, size = HISTORY_CHUNK) {
 
 /**
  * Tên và avatar theo uid (getUserInfo) và theo nhóm (getGroupInfo), mỗi lần tối đa 50 id; lỗi thì bỏ qua (tên rỗng),
- * như threadProfile của gateway.mjs. Trả Map `u:<id>` / `g:<id>` -> {name, avatar}.
+ * như threadProfile của gateway.mjs. Trả Map `u:<id>` / `g:<id>` -> {name, avatar, parts?}; `parts`: nhóm chưa có ảnh
+ * riêng thì ảnh vài thành viên để gateway ghép (groupAvatarParts, bỏ `ownId`).
  */
-export async function resolveProfiles(api, userIds, groupIds = []) {
+export async function resolveProfiles(api, userIds, groupIds = [], ownId = "") {
     const out = new Map();
     for (const ids of chunk([...new Set(userIds)].filter(Boolean), PROFILE_BATCH)) {
         try {
@@ -297,7 +298,11 @@ export async function resolveProfiles(api, userIds, groupIds = []) {
             const map = (await api.getGroupInfo(ids))?.gridInfoMap || {};
             for (const id of ids) {
                 const info = map[id];
-                if (info) out.set(`g:${id}`, { name: info.name || "", avatar: info.fullAvt || info.avt || "" });
+                if (!info) continue;
+                const profile = { name: info.name || "", avatar: info.fullAvt || info.avt || "" };
+                const parts = groupAvatarParts(info, ownId);
+                if (parts.length) profile.parts = parts;
+                out.set(`g:${id}`, profile);
             }
         } catch {
             // Như trên.
@@ -432,7 +437,7 @@ export class HistoryImport {
                 }
                 userIds.delete(ownId);
                 const groupIds = threads.filter((t) => Number(t.type) === GROUP).map((t) => String(t.threadId));
-                const profiles = await resolveProfiles(api, [...userIds], groupIds);
+                const profiles = await resolveProfiles(api, [...userIds], groupIds, ownId);
                 const nameOf = (uid) => profiles.get(`u:${uid}`)?.name || "";
                 const avatarOf = (uid) => profiles.get(`u:${uid}`)?.avatar || "";
 
@@ -453,6 +458,8 @@ export class HistoryImport {
                         name: profile.name || str(quotedName),
                         avatar: profile.avatar || "",
                     };
+                    // Nhóm chưa có ảnh riêng: ảnh thành viên để gateway ghép (như thread_avatar_parts của /v1/inbound).
+                    if (isGroup && !thread.avatar && profile.parts?.length) thread.avatar_parts = profile.parts;
                     let sent = false;
                     try {
                         for (const part of chunk(converted.messages)) {
