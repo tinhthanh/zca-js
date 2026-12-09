@@ -23,6 +23,8 @@ deploy/
 ├── call.mjs                    # chuyển sự kiện gọi điện sang zalo-call (ZALO_CALL_EVENTS_URL)
 ├── trace.mjs                   # ghi payload gốc của tài khoản thử (ZALO_TRACE)
 ├── directory.mjs               # danh bạ Zalo: số -> uid đã biết, lượt tìm số, bạn bè (xem "Danh bạ Zalo")
+├── syncprobe.mjs               # đo thử "Đồng bộ tin nhắn" (syncMessages), chỉ số liệu
+├── historyimport.mjs           # nhập lịch sử Zalo vào omi (syncMessages -> POST /v1/history)
 └── tests/deploy.test.mjs       # node:test
 ```
 
@@ -102,9 +104,37 @@ Khi bật gateway, server HTTP của bot (cùng `GATEWAY_TOKEN` với `/send`) c
 | `POST /accounts/<tên>/login` | Bắt đầu đăng nhập QR ngay trong bot (tối đa `MAX_QR` mã). Một tài khoản chỉ một Zalo: uid gắn trong `<tài khoản>/owner.json` (ghi lần đầu tài khoản chạy được); quét bằng Zalo khác thì `error`, giữ credentials cũ. Đổi Zalo thì gỡ rồi thêm lại |
 | `GET /accounts/<tên>/login` | Trạng thái: `qr` (kèm ảnh `data:image/png`), `scanned`, `confirming`, `success`, `error` |
 | `POST /accounts/<tên>/restart` | Kết nối lại |
+| `POST /accounts/<tên>/history-probe?days=14` / `GET` | Đo thử `syncMessages` trên phiên của bot: chỉ số liệu (hội thoại, tin, loại tin), không nội dung |
+| `POST /accounts/<tên>/history-import?days=14&scope=user` | Nhập lịch sử vào omi (bên dưới). `days` 1..90 (mặc định 14), `scope` `user` (chỉ 1-1, mặc định) hoặc `all` (thêm nhóm); sai thì 400. Tài khoản phải đang chạy (409), một lần mỗi lúc, không chạy cùng `history-probe` (409) |
+| `GET /accounts/<tên>/history-import` | Trạng thái: `status` (`idle`, `waiting_phone`, `syncing`, `sending`, `done`, `error`), `progress`, `summary`, `error` |
 | `DELETE /accounts/<tên>` | Dừng và xoá thư mục tài khoản, cùng tin đã nhớ của tài khoản trong `recent-messages.json` và file trace. Đăng nhập QR đang chờ mà quét xong sau đó thì bị bỏ, không tạo lại tài khoản |
 
 Đăng nhập thành công thì lưu `credentials.json` (0600) và chạy tài khoản ngay, không cần restart. Bot vẫn khởi động khi chưa có tài khoản nào (chế độ gateway) để thêm từ giao diện; chạy riêng không gateway thì vẫn cần ít nhất một tài khoản.
+
+### Nhập lịch sử Zalo vào omi (historyimport.mjs)
+
+`POST /accounts/<tên>/history-import` chạy `api.syncMessages` ("Đồng bộ tin nhắn" từ điện thoại) trên **chính phiên của bot** (mở phiên thứ hai sẽ đá phiên của bot), lấy `days` ngày gần nhất. Điện thoại phải online và chủ tài khoản bấm xác nhận trong app Zalo (`waiting_phone`). Đồng bộ xong (`syncing`) thì gửi từng hội thoại (`sending`) tới gateway `POST {GATEWAY_URL}/v1/history` (Bearer `GATEWAY_TOKEN`), lần lượt, mỗi request tối đa 300 tin, cũ trước; chờ 120 giây mỗi request, thử lại sau 2 rồi 5 giây khi lỗi mạng / 429 / 5xx (gateway chống trùng theo `id`). 4xx khác thì ghi lỗi của hội thoại đó rồi làm tiếp; 404 (gateway chưa có route), 401/403 thì dừng hẳn với `error`. `summary`: `threads_total`, `threads_sent`, `messages_sent`, `imported`/`skipped` (gateway trả), `threads_skipped` (`unresolved`, `group`, `empty`), `skipped_by_kind` (`system`, `empty`, `no_id`), `sync_errors`, `errors` (`thread_id`, lỗi; tối đa 20). Log và trạng thái không có nội dung tin.
+
+```json
+{
+  "channel": "zalo",
+  "account": "vetgo-test.thanh",
+  "thread": {"thread_id": "<uid hoặc id nhóm>", "is_group": false, "name": "<tên>", "avatar": "<https hoặc rỗng>"},
+  "messages": [
+    {"id": "<msgId hoặc cli:<cliMsgId>>", "ts": 1764124235287, "from_me": false, "sender_id": "<uid>",
+     "sender_name": "<tên; Chủ tài khoản khi from_me>", "kind": "text|photo|file|sticker|link|call|contact|other",
+     "text": "<chữ, rỗng với ảnh/tệp không chú thích>", "files": [{"url": "https://...", "name": "", "mime": ""}],
+     "quote": {"text": "<chữ tin được trích>", "sender_name": "<người viết>"}}
+  ]
+}
+```
+
+Gateway trả 200 `{"imported": N, "skipped": M}`, lỗi `{"error": "..."}`. `quote` chỉ có khi tin trả lời trích dẫn.
+
+- Bỏ hội thoại không rõ id (`threadId` null), rỗng, và nhóm khi `scope=user`. `from_me`: `uidFrom` là uid của tài khoản (`getOwnId`). `id`: `msgId`, hoặc `cli:<cliMsgId>` khi `msgId` là `"0"`.
+- Theo `msgType` của giao thức đồng bộ (chữ dùng lại nhãn của tin trực tiếp trong `content.mjs`): 0 chữ (cả chữ định dạng `rtf`) → `text`; 4 ảnh, 23 GIF → `photo` (tệp từ `href`, chữ là chú thích); 19 tệp → `file` (tên là `title`); 3 video / tin thoại → `file` (`🎬 Video · m:ss` / không chữ); 10 → `sticker` `🧩 Sticker`; 12 thẻ: `recommened.calltime`/`misscall` → `call` (`📞 Cuộc gọi thoại · 1:05`, `📞 Cuộc gọi video nhỡ`), `recommened.link` và 22 → `link` (`🔗 tiêu đề` + link), `recommened.user` → `contact` (`👤 Danh thiếp: tên`); 24 → `other` `💳 Thẻ ngân hàng`; 20 (bình chọn / nhắc hẹn) → `other`; 15 (thông báo hệ thống của Zalo) bị bỏ; loại khác → `other` với chữ nếu có, không thì `[Tin chưa hỗ trợ]`. Content dạng JSON chỉ lấy chữ (`title`, `msg`...), không gửi nguyên JSON. Tin chuyển tiếp có dòng `🔁 Tin được chuyển tiếp`.
+- Tệp gửi dạng **URL CDN của Zalo** (gateway tự tải, khác tin trực tiếp gửi base64): link Zalo hết hạn sau một thời gian nên gateway cần tải ngay.
+- Tên, avatar: `getUserInfo` (1-1 và người gửi trong nhóm) và `getGroupInfo` (nhóm), mỗi lần 50 id, lỗi thì bỏ qua; 1-1 chưa có tên thì lấy tên khách trong trích dẫn (`fromD`). Trích dẫn không có chữ (tin ảnh, tệp) lấy tóm tắt của tin gốc trong cùng hội thoại (`🖼️ Ảnh`), không có thì `[Tệp đính kèm]`.
 
 ### Tin giàu nội dung và sự kiện
 
@@ -150,6 +180,6 @@ git fetch upstream && git merge upstream/main
 cd deploy && docker compose build && docker compose up -d
 ```
 
-Fork chỉ thêm `deploy/`, nên merge không conflict. Các API upstream mà deploy dùng (soát khi merge upstream): `Zalo` (`login`, `loginQR`), `LoginQRCallbackEventType` (import từ `dist/apis/loginQR.js`), `ThreadType`, `api.listener` (sự kiện `connected`, `disconnected`, `closed`, `error`, `message`, `undo`, `reaction`, `typing`, `seen_messages`, `group_event`, `friend_event`, `old_messages`, `cipher_key`; `requestOldMessages`), `api.sendMessage`, `api.sendVoice`, `api.sendVideo`, `api.acceptFriendRequest`, `api.uploadAttachment`, `api.addReaction`, `api.undo`, `api.findUser`, `api.getUserInfo`, `api.getGroupInfo`, `api.getStickersDetail`, `api.fetchAccountInfo`, `api.getOwnId`, `api.getContext`.
+Fork chỉ thêm `deploy/`, nên merge không conflict. Các API upstream mà deploy dùng (soát khi merge upstream): `Zalo` (`login`, `loginQR`), `LoginQRCallbackEventType` (import từ `dist/apis/loginQR.js`), `ThreadType`, `api.listener` (sự kiện `connected`, `disconnected`, `closed`, `error`, `message`, `undo`, `reaction`, `typing`, `seen_messages`, `group_event`, `friend_event`, `old_messages`, `cipher_key`; `requestOldMessages`), `api.sendMessage`, `api.sendVoice`, `api.sendVideo`, `api.acceptFriendRequest`, `api.uploadAttachment`, `api.addReaction`, `api.undo`, `api.findUser`, `api.getUserInfo`, `api.getGroupInfo`, `api.getStickersDetail`, `api.fetchAccountInfo`, `api.getOwnId`, `api.getContext`, `api.syncMessages`.
 
 Biến môi trường khác: `LOGIN_PORT` (6081), `ZALO_ACCOUNTS_DIR` (`/data/accounts`), `BOT_PREFIX` (`/`), `BOT_CPUS`/`BOT_MEMORY_LIMIT` (compose chạy riêng).

@@ -22,6 +22,8 @@ deploy/
 ├── history.mjs                 # per-account connection history (history.json)
 ├── call.mjs                    # forwards call events to zalo-call (ZALO_CALL_EVENTS_URL)
 ├── trace.mjs                   # records raw payloads of test accounts (ZALO_TRACE)
+├── syncprobe.mjs               # measures "Sync messages" (syncMessages), numbers only
+├── historyimport.mjs           # imports Zalo history into omi (syncMessages -> POST /v1/history)
 └── tests/deploy.test.mjs       # node:test
 ```
 
@@ -82,9 +84,18 @@ With the gateway enabled, the bot's HTTP server (same `GATEWAY_TOKEN` as `/send`
 | `POST /accounts/<name>/login` | Start a QR sign-in inside the bot (up to `MAX_QR` codes). One account is one Zalo user: the uid is bound in `<account>/owner.json` (written the first time the account runs); scanning with another Zalo user ends in `error` and keeps the old credentials. To switch users remove the account and add it again |
 | `GET /accounts/<name>/login` | Status: `qr` (with a `data:image/png` image), `scanned`, `confirming`, `success`, `error` |
 | `POST /accounts/<name>/restart` | Reconnect |
+| `POST /accounts/<name>/history-probe?days=14` / `GET` | Dry run of `syncMessages` on the bot's session: numbers only (conversations, messages, types), no content |
+| `POST /accounts/<name>/history-import?days=14&scope=user` | Import history into omi (below). `days` 1..90 (default 14), `scope` `user` (1-1 only, default) or `all` (adds groups); invalid values give 400. The account must be running (409), one run at a time, never together with `history-probe` (409) |
+| `GET /accounts/<name>/history-import` | Status: `status` (`idle`, `waiting_phone`, `syncing`, `sending`, `done`, `error`), `progress`, `summary`, `error` |
 | `DELETE /accounts/<name>` | Stop and delete the account directory, with the account's remembered messages in `recent-messages.json` and its trace file. A pending QR login scanned afterwards is dropped and doesn't recreate the account |
 
 A successful sign-in writes `credentials.json` (0600) and starts the account right away, no restart needed. In gateway mode the bot also starts with no accounts so they can be added from the UI; standalone (no gateway) still needs at least one account.
+
+### Importing Zalo history into omi (historyimport.mjs)
+
+`POST /accounts/<name>/history-import` runs `api.syncMessages` (Zalo's "Sync messages" from the phone) on **the bot's own session** (a second session would kick the bot's) for the last `days` days. The phone must be online and the owner confirms in the Zalo app (`waiting_phone`). After the sync (`syncing`) each conversation is sent (`sending`) to the gateway `POST {GATEWAY_URL}/v1/history` (Bearer `GATEWAY_TOKEN`), one after another, at most 300 messages per request, oldest first; 120 s timeout per request, retried after 2 then 5 s on network errors / 429 / 5xx (the gateway dedupes by `id`). Other 4xx record an error for that conversation and go on; 404 (gateway without the route), 401/403 stop the run with `error`. `summary`: `threads_total`, `threads_sent`, `messages_sent`, `imported`/`skipped` (from the gateway), `threads_skipped` (`unresolved`, `group`, `empty`), `skipped_by_kind` (`system`, `empty`, `no_id`), `sync_errors`, `errors` (`thread_id`, error; up to 20). Logs and status never contain message text.
+
+Payload: `{channel: "zalo", account, thread: {thread_id, is_group, name, avatar}, messages: [{id, ts, from_me, sender_id, sender_name, kind, text, files: [{url, name, mime}], quote?: {text, sender_name}}]}`; `kind` is `text|photo|file|sticker|link|call|contact|other`, `id` is `msgId` or `cli:<cliMsgId>` when `msgId` is `"0"`, `sender_name` is `Chủ tài khoản` when `from_me`. The gateway answers 200 `{"imported": N, "skipped": M}`, errors `{"error": "..."}`. Files are sent as **Zalo CDN URLs** (the gateway downloads them; live messages send base64) and those links expire, so the gateway should fetch them right away. The `msgType` mapping, name resolution (`getUserInfo` / `getGroupInfo`, 50 ids per call, best effort) and quote handling are described in the Vietnamese README.
 
 ### Rich content and events
 
@@ -130,6 +141,6 @@ git fetch upstream && git merge upstream/main
 cd deploy && docker compose build && docker compose up -d
 ```
 
-The fork only adds `deploy/`, so merges do not conflict. Upstream APIs the deployment uses (check them when merging upstream): `Zalo` (`login`, `loginQR`), `LoginQRCallbackEventType` (imported from `dist/apis/loginQR.js`), `ThreadType`, `api.listener` (events `connected`, `disconnected`, `closed`, `error`, `message`, `undo`, `reaction`, `typing`, `seen_messages`, `group_event`, `friend_event`, `old_messages`, `cipher_key`; `requestOldMessages`), `api.sendMessage`, `api.sendVoice`, `api.sendVideo`, `api.acceptFriendRequest`, `api.uploadAttachment`, `api.addReaction`, `api.undo`, `api.findUser`, `api.getUserInfo`, `api.getGroupInfo`, `api.getStickersDetail`, `api.fetchAccountInfo`, `api.getOwnId`, `api.getContext`.
+The fork only adds `deploy/`, so merges do not conflict. Upstream APIs the deployment uses (check them when merging upstream): `Zalo` (`login`, `loginQR`), `LoginQRCallbackEventType` (imported from `dist/apis/loginQR.js`), `ThreadType`, `api.listener` (events `connected`, `disconnected`, `closed`, `error`, `message`, `undo`, `reaction`, `typing`, `seen_messages`, `group_event`, `friend_event`, `old_messages`, `cipher_key`; `requestOldMessages`), `api.sendMessage`, `api.sendVoice`, `api.sendVideo`, `api.acceptFriendRequest`, `api.uploadAttachment`, `api.addReaction`, `api.undo`, `api.findUser`, `api.getUserInfo`, `api.getGroupInfo`, `api.getStickersDetail`, `api.fetchAccountInfo`, `api.getOwnId`, `api.getContext`, `api.syncMessages`.
 
 Other environment variables: `LOGIN_PORT` (6081), `ZALO_ACCOUNTS_DIR` (`/data/accounts`), `BOT_PREFIX` (`/`), `BOT_CPUS`/`BOT_MEMORY_LIMIT` (standalone compose).

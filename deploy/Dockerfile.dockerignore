@@ -24,3 +24,4 @@ deploy
 !deploy/actions.mjs
 !deploy/directory.mjs
 !deploy/syncprobe.mjs
+!deploy/historyimport.mjs
