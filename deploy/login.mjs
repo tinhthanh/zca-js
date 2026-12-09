@@ -12,7 +12,9 @@ import {
     CREDENTIALS_FILE,
     log,
     readCredentials,
+    rememberOwner,
     writePrivateJson,
+    wrongOwnerMessage,
 } from "./common.mjs";
 
 const ACCOUNT = process.env.ACCOUNT || "default";
@@ -104,17 +106,28 @@ try {
         }
     });
 
-    const context = api.getContext();
-    writePrivateJson(credentialsPath, {
-        cookie: context.cookie.toJSON()?.cookies || [],
-        imei: context.imei,
-        userAgent: context.userAgent,
-    });
-    state.status = "Đăng nhập thành công. Có thể đóng trang này.";
-    log(ACCOUNT, "login", `Đã lưu credentials vào ${credentialsPath}.`);
+    const uid = String(api.getOwnId?.() || "");
+    const wrong = wrongOwnerMessage(path.dirname(credentialsPath), uid);
+    let code = 0;
+    if (wrong) {
+        // Giữ credentials cũ: kênh chỉ nhận lại đúng tài khoản Zalo đã gắn.
+        state.status = wrong;
+        log(ACCOUNT, "login", wrong);
+        code = 3;
+    } else {
+        const context = api.getContext();
+        writePrivateJson(credentialsPath, {
+            cookie: context.cookie.toJSON()?.cookies || [],
+            imei: context.imei,
+            userAgent: context.userAgent,
+        });
+        rememberOwner(path.dirname(credentialsPath), uid);
+        state.status = "Đăng nhập thành công. Có thể đóng trang này.";
+        log(ACCOUNT, "login", `Đã lưu credentials vào ${credentialsPath}.`);
+    }
     // Cho trang kịp hiển thị trạng thái cuối trước khi tắt server.
-    setTimeout(() => server.close(() => process.exit(0)), 3000).unref();
-    setTimeout(() => process.exit(0), 5000);
+    setTimeout(() => server.close(() => process.exit(code)), 3000).unref();
+    setTimeout(() => process.exit(code), 5000);
 } catch (error) {
     log(ACCOUNT, "login", `Đăng nhập thất bại: ${error?.message || error}`);
     server.close();

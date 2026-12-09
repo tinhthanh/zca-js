@@ -6,7 +6,16 @@ import path from "node:path";
 
 import { LoginQRCallbackEventType } from "../dist/apis/loginQR.js";
 import { Zalo } from "../dist/index.js";
-import { ACCOUNTS_DIR, ACCOUNT_NAME_PATTERN, CREDENTIALS_FILE, log, onlyAccount, writePrivateJson } from "./common.mjs";
+import {
+    ACCOUNTS_DIR,
+    ACCOUNT_NAME_PATTERN,
+    CREDENTIALS_FILE,
+    log,
+    onlyAccount,
+    rememberOwner,
+    writePrivateJson,
+    wrongOwnerMessage,
+} from "./common.mjs";
 
 const MAX_QR = Number(process.env.MAX_QR || 5); // mỗi mã QR sống ~100 giây
 const SESSION_KEEP_MS = 10 * 60 * 1000; // giữ kết quả để giao diện kịp đọc
@@ -140,12 +149,24 @@ export function accountRoutes(
                     log(name, "accounts", "Bỏ kết quả đăng nhập QR: tài khoản đã gỡ trong lúc chờ.");
                     return;
                 }
+                // Một kênh chỉ một tài khoản Zalo: tài khoản khác sẽ trả lời các hội thoại cũ.
+                // Giữ credentials cũ; đổi tài khoản thì gỡ kênh rồi thêm lại.
+                const dir = path.join(accountsDir, name);
+                const uid = String(api.getOwnId?.() || "");
+                const ownerName = manager.list().find((a) => a.name === name)?.profile?.displayName || "";
+                const wrong = wrongOwnerMessage(dir, uid, ownerName);
+                if (wrong) {
+                    session.set("error", wrong);
+                    log(name, "accounts", `Từ chối đăng nhập QR bằng tài khoản Zalo khác (uid ${uid}).`);
+                    return;
+                }
                 const context = api.getContext();
-                writePrivateJson(path.join(accountsDir, name, CREDENTIALS_FILE), {
+                writePrivateJson(path.join(dir, CREDENTIALS_FILE), {
                     cookie: context.cookie.toJSON()?.cookies || [],
                     imei: context.imei,
                     userAgent: context.userAgent,
                 });
+                rememberOwner(dir, uid);
                 session.set("success", "Đăng nhập thành công, tài khoản đang kết nối.");
                 log(name, "accounts", "Đăng nhập QR thành công, khởi động tài khoản.");
                 await manager.restart(name);

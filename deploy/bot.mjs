@@ -15,7 +15,15 @@ import { watchdogStaleMs, watchSocket } from "./watchdog.mjs";
 import { openTrace, removeTrace } from "./trace.mjs";
 import { closeCause, ConnectionHistory, HISTORY_FILE } from "./history.mjs";
 import { accountRoutes, describeAccountError, retryDelay, sessionExpired } from "./accounts.mjs";
-import { ACCOUNTS_DIR, CREDENTIALS_FILE, discoverAccounts, log, onlyAccount, readCredentials } from "./common.mjs";
+import {
+    ACCOUNTS_DIR,
+    CREDENTIALS_FILE,
+    discoverAccounts,
+    log,
+    onlyAccount,
+    readCredentials,
+    rememberOwner,
+} from "./common.mjs";
 import {
     forwardFriendEvent,
     forwardSeen,
@@ -108,6 +116,8 @@ async function runAccount(name, dir, ctl) {
     const { listener } = api;
     ctl.listener = listener;
     if (ctl.stopped) return;
+    // Kênh đã chạy trước khi có owner.json: gắn với tài khoản đang đăng nhập.
+    rememberOwner(dir, api.getOwnId());
     if (gatewayEnabled()) await registerAccount(name, api);
     let profile = {};
     try {

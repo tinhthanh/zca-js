@@ -15,6 +15,35 @@ export function onlyAccount(value = process.env.BOT_ACCOUNT || "") {
     return name;
 }
 export const CREDENTIALS_FILE = "credentials.json";
+/** uid Zalo của tài khoản đã gắn ({uid}): ghi lần đầu tài khoản chạy được, đăng nhập lại phải đúng uid này. */
+export const OWNER_FILE = "owner.json";
+
+/** uid Zalo tài khoản đã gắn, "" nếu chưa gắn. */
+export function readOwner(dir) {
+    try {
+        const uid = JSON.parse(fs.readFileSync(path.join(dir, OWNER_FILE), "utf-8"))?.uid;
+        return typeof uid === "string" && /^\d+$/.test(uid) ? uid : "";
+    } catch {
+        return "";
+    }
+}
+
+/** Gắn tài khoản với uid nếu chưa gắn. */
+export function rememberOwner(dir, uid) {
+    const id = String(uid || "");
+    if (/^\d+$/.test(id) && !readOwner(dir)) writePrivateJson(path.join(dir, OWNER_FILE), { uid: id });
+}
+
+/** Lời báo khi quét QR bằng tài khoản Zalo khác tài khoản đã gắn; "" nếu đúng tài khoản hoặc chưa gắn. */
+export function wrongOwnerMessage(dir, uid, ownerName = "") {
+    const owner = readOwner(dir);
+    if (!owner || owner === String(uid)) return "";
+    const who = ownerName ? `«${ownerName}» (uid ${owner})` : `uid ${owner}`;
+    return (
+        `Kênh này gắn với tài khoản Zalo ${who}, vừa quét bằng tài khoản khác (uid ${uid}). ` +
+        "Hãy quét bằng đúng tài khoản đó. Muốn đổi tài khoản thì gỡ kênh rồi thêm lại."
+    );
+}
 
 export function log(label, tag, message) {
     const time = new Date().toTimeString().slice(0, 8);
