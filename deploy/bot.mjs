@@ -115,6 +115,7 @@ async function runAccount(name, dir, ctl) {
     }
     const { listener } = api;
     ctl.listener = listener;
+    ctl.api = api;
     if (ctl.stopped) return;
     // Kênh đã chạy trước khi có owner.json: gắn với tài khoản đang đăng nhập.
     rememberOwner(dir, api.getOwnId());
@@ -336,6 +337,8 @@ const manager = {
         forgetAccount(name);
         removeTrace(name);
     },
+    /** API zca-js của tài khoản đang chạy (null nếu chưa kết nối): history-probe dùng chính phiên của bot. */
+    api: (name) => (accountStates[name] === "running" ? running.get(name)?.api || null : null),
     restart: async (name) => {
         await stopAccount(name);
         historyOf(name).record("manual", "Khởi động lại tài khoản (đăng nhập lại hoặc bấm Kết nối lại)");

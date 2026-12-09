@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { LoginQRCallbackEventType } from "../dist/apis/loginQR.js";
 import { Zalo } from "../dist/index.js";
+import { SyncProbe } from "./syncprobe.mjs";
 import {
     ACCOUNTS_DIR,
     ACCOUNT_NAME_PATTERN,
@@ -125,6 +126,12 @@ export function accountRoutes(
     } = {},
 ) {
     const sessions = new Map();
+    /** Thử đồng bộ tin cũ của từng tài khoản (syncprobe.mjs). */
+    const probes = new Map();
+    const probeFor = (name) => {
+        if (!probes.has(name)) probes.set(name, new SyncProbe());
+        return probes.get(name);
+    };
 
     function sessionFor(name) {
         const s = sessions.get(name);
@@ -234,6 +241,18 @@ export function accountRoutes(
             const session = sessionFor(name);
             if (session) json(200, session.toJSON());
             else reply(res, 404, "no login session");
+        } else if (action === "history-probe" && req.method === "POST") {
+            // Chỉ đo (không ghi gì vào omi): chạy syncMessages trên phiên đang chạy của bot.
+            const api = manager.api?.(name);
+            const probe = probeFor(name);
+            if (!api) reply(res, 409, "account not running");
+            else if (probe.busy) json(409, probe.toJSON());
+            else {
+                probe.start(api, Number(url.searchParams.get("days")) || 14, (message) => log(name, "sync", message));
+                json(202, probe.toJSON());
+            }
+        } else if (action === "history-probe" && req.method === "GET") {
+            json(200, probeFor(name).toJSON());
         } else if (action === "restart" && req.method === "POST") {
             if (!manager.list().some((a) => a.name === name)) reply(res, 404, "unknown account");
             else {
