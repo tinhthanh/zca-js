@@ -18,6 +18,7 @@ import {
     writePrivateJson,
     wrongOwnerMessage,
 } from "../common.mjs";
+import { summarizeSync } from "../syncprobe.mjs";
 import {
     findCoordinates,
     formatBytes,
@@ -2262,4 +2263,90 @@ test("forwardedLabel: tin chuyển tiếp (reference.type 3, trace shop1 02/12) 
     assert.equal(forwardedLabel(forwarded), "🔁 Tin được chuyển tiếp");
     assert.equal(forwardedLabel({ data: { content: "x" } }), "");
     assert.equal(forwardedLabel({ data: { reference: { type: 1 } } }), "");
+});
+
+test("summarizeSync: chỉ số liệu, không nội dung hay id", () => {
+    const result = {
+        conversations: [
+            {
+                threadId: "111",
+                type: 0,
+                messages: [
+                    { msgType: 1, ts: 1000, uidFrom: "111", content: "bí mật", meta: { attachs: [], mentions: [] } },
+                    {
+                        msgType: 2,
+                        ts: 3000,
+                        uidFrom: null,
+                        content: "{}",
+                        meta: { attachs: [{}, {}], mentions: [], quote: {} },
+                    },
+                ],
+            },
+            { threadId: "222", type: 1, messages: [] },
+            { threadId: null, type: 0, messages: [{ msgType: 1, ts: 2000, uidFrom: "9", content: "x" }] },
+        ],
+        errors: [{ partition: "oneone/abc", code: 7 }],
+    };
+    const s = summarizeSync(result, { from: 0, startedAt: 10, finishedAt: 60 });
+    assert.deepEqual(s.conversations, { total: 3, user: 1, group: 1, unresolved: 1, empty: 1 });
+    assert.equal(s.messages.total, 3);
+    assert.deepEqual(s.messages.by_msg_type, { 1: 2, 2: 1 });
+    assert.equal(s.messages.with_attachments, 1);
+    assert.equal(s.messages.attachments, 2);
+    assert.equal(s.messages.quotes, 1);
+    assert.equal(s.messages.unknown_sender, 1);
+    assert.equal(s.messages.max_per_conversation, 2);
+    assert.equal(s.messages.oldest, new Date(1000).toISOString());
+    assert.equal(s.messages.newest, new Date(3000).toISOString());
+    assert.deepEqual(s.errors, [7]);
+    assert.equal(s.ms, 50);
+    const text = JSON.stringify(s);
+    assert.ok(!text.includes("bí mật") && !text.includes("111") && !text.includes("abc"));
+});
+
+test("accountRoutes history-probe: chạy trên phiên của bot, một lần mỗi lúc, chỉ khi đang chạy", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-probe-"));
+    let finish;
+    const fakeApi = {
+        syncMessages: (opts) => {
+            opts.onProgress?.({ type: "device_status", status: 1 });
+            return new Promise(
+                (resolve) =>
+                    (finish = () =>
+                        resolve({
+                            conversations: [{ threadId: "1", type: 0, messages: [{ msgType: 1, ts: 5 }] }],
+                            errors: [],
+                        })),
+            );
+        },
+    };
+    let running = false;
+    const manager = { list: () => [], api: () => (running ? fakeApi : null) };
+    const handle = accountRoutes(manager, { accountsDir: dir });
+    const call = async (method, url) => {
+        const res = {
+            status: 0,
+            body: "",
+            writeHead(s) {
+                this.status = s;
+            },
+            end(b = "") {
+                this.body = b;
+            },
+        };
+        await handle({ method, url }, res, (r, s, b) => r.writeHead(s) || r.end(b));
+        return res;
+    };
+    assert.equal((await call("POST", "/accounts/shop/history-probe?days=7")).status, 409);
+    running = true;
+    const started = await call("POST", "/accounts/shop/history-probe?days=7");
+    assert.equal(started.status, 202);
+    assert.equal(JSON.parse(started.body).status, "waiting_phone");
+    assert.equal((await call("POST", "/accounts/shop/history-probe")).status, 409); // đang chạy
+    finish();
+    await new Promise((r) => setTimeout(r, 10));
+    const done = JSON.parse((await call("GET", "/accounts/shop/history-probe")).body);
+    assert.equal(done.status, "done");
+    assert.equal(done.result.messages.total, 1);
+    fs.rmSync(dir, { recursive: true, force: true });
 });
