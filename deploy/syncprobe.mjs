@@ -6,6 +6,78 @@
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const PROBE_MAX_DAYS = 90;
 
+const ATTACH_FIELDS = [
+    "type",
+    "action",
+    "href",
+    "params",
+    "thumb",
+    "title",
+    "description",
+    "extInfo",
+    "catId",
+    "id",
+    "childNumber",
+];
+/** Đính kèm có thật (giao thức đồng bộ trả cả phần tử rỗng cho tin chữ). */
+const realAttach = (a) => Boolean(a && (a.href || a.type || a.params || a.thumb || a.title));
+const SHORT_LABEL = /^[\w.-]{1,40}$/;
+
+/** Dạng nội dung: rỗng, JSON (kèm tên khoá cấp đầu) hay chữ thường. Không trả giá trị. */
+function contentShape(content) {
+    if (!content) return { kind: "empty", keys: [] };
+    if (content[0] === "{") {
+        try {
+            const value = JSON.parse(content);
+            if (value && typeof value === "object" && !Array.isArray(value))
+                return { kind: "json", keys: Object.keys(value) };
+        } catch {
+            // Không phải JSON: chữ thường bắt đầu bằng "{".
+        }
+    }
+    return { kind: "text", keys: [] };
+}
+
+/** Theo từng msgType: số tin, đính kèm thật, nhãn loại đính kèm, trường có mặt, dạng nội dung. */
+export function shapesByType(conversations) {
+    const out = {};
+    const add = (set, value) => {
+        if (value !== undefined && value !== null && value !== "") set.add(value);
+    };
+    for (const c of conversations || []) {
+        for (const m of c.messages || []) {
+            const t = (out[m.msgType] ||= {
+                count: 0,
+                real_attachments: 0,
+                attach_types: new Set(),
+                attach_actions: new Set(),
+                attach_fields: new Set(),
+                content: {},
+                json_keys: new Set(),
+                quotes: 0,
+            });
+            t.count++;
+            if (m.meta?.quote) t.quotes++;
+            for (const a of m.meta?.attachs || []) {
+                if (!realAttach(a)) continue;
+                t.real_attachments++;
+                // type/action là nhãn ngắn của Zalo ("photo", "recommened.link"...); giá trị dài thì không ghi.
+                if (SHORT_LABEL.test(a.type || "")) add(t.attach_types, a.type);
+                if (SHORT_LABEL.test(a.action || "")) add(t.attach_actions, a.action);
+                for (const f of ATTACH_FIELDS)
+                    if (a[f] !== undefined && a[f] !== "" && a[f] !== 0) t.attach_fields.add(f);
+            }
+            const shape = contentShape(m.content);
+            t.content[shape.kind] = (t.content[shape.kind] || 0) + 1;
+            for (const k of shape.keys) t.json_keys.add(k);
+        }
+    }
+    for (const t of Object.values(out)) {
+        for (const k of ["attach_types", "attach_actions", "attach_fields", "json_keys"]) t[k] = [...t[k]].sort();
+    }
+    return out;
+}
+
 /** Số liệu của một lần syncMessages (SyncMessagesResponse), không có nội dung tin. */
 export function summarizeSync(result, { from, startedAt, finishedAt }) {
     const conversations = result?.conversations || [];
@@ -30,7 +102,7 @@ export function summarizeSync(result, { from, startedAt, finishedAt }) {
         for (const m of list) {
             messages++;
             byMsgType[m.msgType] = (byMsgType[m.msgType] || 0) + 1;
-            const n = m.meta?.attachs?.length || 0;
+            const n = (m.meta?.attachs || []).filter(realAttach).length;
             if (n) withAttachments++;
             attachments += n;
             if (m.meta?.quote) quotes++;
@@ -55,6 +127,7 @@ export function summarizeSync(result, { from, startedAt, finishedAt }) {
             newest: newest ? new Date(newest).toISOString() : null,
         },
         errors: (result?.errors || []).map((e) => e.code),
+        by_type: shapesByType(conversations),
     };
 }
 

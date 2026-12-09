@@ -2277,8 +2277,17 @@ test("summarizeSync: chỉ số liệu, không nội dung hay id", () => {
                         msgType: 2,
                         ts: 3000,
                         uidFrom: null,
-                        content: "{}",
-                        meta: { attachs: [{}, {}], mentions: [], quote: {} },
+                        content: '{"title":"bí mật 2","href":"https://cdn/x.jpg"}',
+                        meta: {
+                            // Phần tử rỗng (giao thức trả cả cho tin chữ) không phải tệp.
+                            attachs: [
+                                { type: "photo", href: "https://cdn/secret.jpg", title: "Ảnh riêng" },
+                                { params: "{}" },
+                                {},
+                            ],
+                            mentions: [],
+                            quote: {},
+                        },
                     },
                 ],
             },
@@ -2300,8 +2309,21 @@ test("summarizeSync: chỉ số liệu, không nội dung hay id", () => {
     assert.equal(s.messages.newest, new Date(3000).toISOString());
     assert.deepEqual(s.errors, [7]);
     assert.equal(s.ms, 50);
+    assert.deepEqual(s.by_type[2], {
+        count: 1,
+        real_attachments: 2,
+        attach_types: ["photo"],
+        attach_actions: [],
+        attach_fields: ["href", "params", "title", "type"],
+        content: { json: 1 },
+        json_keys: ["href", "title"],
+        quotes: 1,
+    });
+    assert.deepEqual(s.by_type[1].content, { text: 2 });
+    assert.equal(s.by_type[1].real_attachments, 0);
     const text = JSON.stringify(s);
     assert.ok(!text.includes("bí mật") && !text.includes("111") && !text.includes("abc"));
+    assert.ok(!text.includes("secret.jpg") && !text.includes("Ảnh riêng") && !text.includes("cdn/x.jpg"));
 });
 
 test("accountRoutes history-probe: chạy trên phiên của bot, một lần mỗi lúc, chỉ khi đang chạy", async () => {
