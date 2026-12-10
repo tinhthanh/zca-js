@@ -122,6 +122,7 @@ import {
     groupAvatarParts,
     groupMemberIds,
     resolveGroupAvatarParts,
+    actionFailureLine,
 } from "../gateway.mjs";
 import {
     directoryConfig,
@@ -707,6 +708,20 @@ test("tin cũ bị thu hồi chuyển thành sự kiện undo", () => {
     assert.equal(isRecall(old), true);
     assert.equal(isRecall({ data: { content: "hi" } }), false);
     assert.deepEqual(recallOf(old), { data: old.data, threadId: "g1", isSelf: false, isGroup: true });
+});
+
+test("actionFailureLine: log thao tác lỗi kèm mã Zalo và câu lỗi (một dòng, ngắn)", () => {
+    assert.equal(
+        actionFailureLine("Báo đã xem", 502, { code: null, error: "fetch failed" }),
+        "❌ Báo đã xem thất bại (502): fetch failed.",
+    );
+    assert.equal(
+        actionFailureLine("Xem nhắc hẹn", 502, { code: -1, error: "null" }),
+        "❌ Xem nhắc hẹn thất bại (502, mã -1): null.",
+    );
+    assert.equal(actionFailureLine("Gửi danh thiếp", 400, {}), "❌ Gửi danh thiếp thất bại (400).");
+    const long = actionFailureLine("X", 502, { error: "a\n  b " + "c".repeat(500) });
+    assert.ok(!long.includes("\n") && long.length < 240);
 });
 
 test("LoginSession theo dõi các bước đăng nhập QR", () => {

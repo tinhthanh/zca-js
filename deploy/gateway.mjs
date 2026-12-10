@@ -1326,6 +1326,19 @@ async function handleReminder(req, res) {
  * Thao tác trong actions.mjs: kiểm token, đọc JSON, tìm phiên của `account`, ghi log (không ghi nội dung, số điện
  * thoại), trả {status, body} của hàm. `run(api, payload)`; `onOk(payload, body)` sau khi thành công.
  */
+/**
+ * Dòng log khi một thao tác của nhân viên thất bại: mã HTTP, mã Zalo (nếu có) và câu lỗi (ngắn, một dòng), để biết
+ * vì sao mà không phải dò lại. Câu lỗi là của Zalo / zca-js, không có nội dung tin.
+ */
+export function actionFailureLine(label, status, body) {
+    const code = body?.code != null ? `, mã ${body.code}` : "";
+    const reason = String(body?.error ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+    return `❌ ${label} thất bại (${status}${code})${reason ? `: ${reason}` : ""}.`;
+}
+
 function actionHandler(label, run, onOk = null) {
     return async (req, res) => {
         if (req.headers.authorization !== `Bearer ${GATEWAY_TOKEN}`) return reply(res, 401, "unauthorized");
@@ -1337,8 +1350,7 @@ function actionHandler(label, run, onOk = null) {
         if (status === 200) {
             onOk?.(payload, body);
         } else {
-            const code = body?.code != null ? `, mã ${body.code}` : "";
-            log(payload.account, "gateway", `❌ ${label} thất bại (${status}${code}).`);
+            log(payload.account, "gateway", actionFailureLine(label, status, body));
         }
         replyJSON(res, status, body);
     };
