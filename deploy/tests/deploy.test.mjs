@@ -720,6 +720,10 @@ test("actionFailureLine: log thao tác lỗi kèm mã Zalo và câu lỗi (một
         "❌ Xem nhắc hẹn thất bại (502, mã -1): null.",
     );
     assert.equal(actionFailureLine("Gửi danh thiếp", 400, {}), "❌ Gửi danh thiếp thất bại (400).");
+    assert.equal(
+        actionFailureLine("Báo đang soạn", 400, { error: "thread_id không hợp lệ." }),
+        "❌ Báo đang soạn thất bại (400): thread_id không hợp lệ.",
+    );
     const long = actionFailureLine("X", 502, { error: "a\n  b " + "c".repeat(500) });
     assert.ok(!long.includes("\n") && long.length < 240);
 });

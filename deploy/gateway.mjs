@@ -1335,7 +1335,8 @@ export function actionFailureLine(label, status, body) {
     const reason = String(body?.error ?? "")
         .replace(/\s+/g, " ")
         .trim()
-        .slice(0, 200);
+        .slice(0, 200)
+        .replace(/[.\s]+$/, "");
     return `❌ ${label} thất bại (${status}${code})${reason ? `: ${reason}` : ""}.`;
 }
 
