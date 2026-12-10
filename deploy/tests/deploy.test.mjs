@@ -14,7 +14,9 @@ import {
     onlyAccount,
     readCredentials,
     readOwner,
+    readOwnerInfo,
     rememberOwner,
+    rememberOwnerProfile,
     writePrivateJson,
     wrongOwnerMessage,
 } from "../common.mjs";
@@ -25,6 +27,7 @@ import {
     convertThread,
     GATEWAY_TOO_OLD,
     historyMessageId,
+    HISTORY_CONFIRM_TIMEOUT_MS,
     HistoryImport,
     jsonText,
     postHistory,
@@ -60,6 +63,7 @@ import {
     accountRoutes,
     describeAccountError,
     LoginSession,
+    QR_LIFETIME_MS,
     retryDelay,
     SESSION_EXPIRED_MESSAGE,
     sessionExpired,
@@ -718,6 +722,47 @@ test("LoginSession theo dõi các bước đăng nhập QR", () => {
     assert.equal(session.status, "scanned");
     session.set("success", "ok");
     assert.equal(session.toJSON().qr, null);
+});
+
+test("LoginSession: mã lỗi, số lần và giờ hết hạn mã QR cho màn đăng nhập từng bước", () => {
+    const session = new LoginSession("shop");
+    const actions = { retry: () => {}, abort: () => {} };
+    const before = Date.now();
+    session.onEvent({ type: LoginQRCallbackEventType.QRCodeGenerated, data: { image: "AAA" }, actions });
+    const qr = session.toJSON();
+    assert.equal(qr.code, null);
+    assert.equal(qr.qr_count, 1);
+    assert.ok(qr.max_qr >= 1);
+    assert.ok(qr.qr_expires_at >= before + QR_LIFETIME_MS && qr.qr_expires_at <= Date.now() + QR_LIFETIME_MS);
+    session.onEvent({ type: LoginQRCallbackEventType.QRCodeScanned, actions });
+    assert.equal(session.toJSON().qr_expires_at, null, "đã quét: thôi đếm ngược");
+    // Hết lượt tạo mã: lời báo không còn ngôn ngữ kỹ thuật, kèm mã để giao diện hiện nút Thử lại.
+    session.qrCount = qr.max_qr;
+    session.onEvent({ type: LoginQRCallbackEventType.QRCodeExpired, actions });
+    assert.equal(session.toJSON().status, "error");
+    assert.equal(session.toJSON().code, "qr_exhausted");
+    assert.match(session.toJSON().message, /hết hạn/);
+    session.set("error", "x");
+    assert.equal(session.toJSON().code, "failed");
+    session.set("success", "ok");
+    assert.equal(session.toJSON().code, null);
+});
+
+test("owner.json: lưu tên, ảnh chủ tài khoản đúng uid; lời báo quét sai dùng tên đã lưu", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-owner-"));
+    assert.equal(readOwnerInfo(dir), null);
+    rememberOwnerProfile(dir, "111", { displayName: "A" });
+    assert.equal(readOwnerInfo(dir), null, "chưa gắn: không ghi");
+    rememberOwner(dir, "111");
+    assert.deepEqual(readOwnerInfo(dir), { uid: "111", name: "", avatar: "" });
+    rememberOwnerProfile(dir, "222", { displayName: "Người khác" });
+    assert.equal(readOwnerInfo(dir).name, "", "khác uid: không ghi");
+    rememberOwnerProfile(dir, "111", { displayName: "Huỳnh Tính Thành", avatar: "https://av/1" });
+    assert.deepEqual(readOwnerInfo(dir), { uid: "111", name: "Huỳnh Tính Thành", avatar: "https://av/1" });
+    rememberOwnerProfile(dir, "111", { displayName: "", avatar: "" });
+    assert.equal(readOwnerInfo(dir).name, "Huỳnh Tính Thành", "hồ sơ trống: giữ tên cũ");
+    assert.equal(readOwner(dir), "111");
+    assert.match(wrongOwnerMessage(dir, "999"), /«Huỳnh Tính Thành» \(uid 111\)/);
 });
 
 test("accountRoutes: danh sách, đăng nhập QR lưu credentials rồi chạy tài khoản", async () => {
@@ -2873,6 +2918,47 @@ test("HistoryImport: chia hội thoại dài thành lô 300 tin cũ trước, pa
     assert.deepEqual(s.sync_errors, [5]);
     assert.deepEqual(run.progress, { type: "sending", threads_done: 2, threads_total: 2, messages_sent: 651 });
     assert.ok(!JSON.stringify(run.toJSON()).includes("bí mật"));
+});
+
+test("HistoryImport: lưu kết quả lần cuối vào file, nạp lại sau khi khởi động lại", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-hist-"));
+    const file = path.join(dir, "history-import.json");
+    let confirmTimeout = 0;
+    const api = fakeSyncApi([{ threadId: "222", type: 0, messages: [synced(0, { content: "bí mật" })] }]);
+    const sync = api.syncMessages;
+    api.syncMessages = (opts) => {
+        confirmTimeout = opts.confirmTimeout;
+        return sync(opts);
+    };
+    const run = new HistoryImport({ file });
+    assert.equal(run.toJSON().status, "idle");
+    await run.start(
+        api,
+        { account: "a", days: 7 },
+        { post: async (b) => ({ imported: b.messages.length, skipped: 0 }) },
+    );
+    assert.equal(confirmTimeout, HISTORY_CONFIRM_TIMEOUT_MS);
+    const done = run.toJSON();
+    assert.equal(done.status, "done");
+    assert.ok(done.started_at && done.finished_at >= done.started_at);
+    assert.equal(done.confirm_timeout_ms, HISTORY_CONFIRM_TIMEOUT_MS);
+    assert.ok(!fs.readFileSync(file, "utf-8").includes("bí mật"), "file không có nội dung tin");
+
+    const again = new HistoryImport({ file }).toJSON();
+    assert.equal(again.status, "done");
+    assert.equal(again.summary.imported, 1);
+    assert.equal(again.finished_at, done.finished_at);
+    assert.equal(again.progress, null);
+
+    const failing = new HistoryImport({ file });
+    await failing.start(
+        { syncMessages: async () => Promise.reject(new Error("The phone did not come back online in time")) },
+        { account: "a" },
+    );
+    const err = new HistoryImport({ file }).toJSON();
+    assert.equal(err.status, "error");
+    assert.equal(err.error, "The phone did not come back online in time");
+    assert.equal(new HistoryImport().toJSON().status, "idle", "không có file: như cũ");
 });
 
 test("HistoryImport: scope all gửi cả nhóm kèm tên nhóm; lỗi một hội thoại không dừng, 404 thì dừng hẳn", async () => {

@@ -1,12 +1,19 @@
 // Nhập lịch sử Zalo vào omi: chạy api.syncMessages ("Đồng bộ tin nhắn" từ điện thoại) trên chính phiên của bot (mở
 // phiên thứ hai sẽ đá phiên của bot, D37), đổi từng tin sang dạng chung rồi gửi gateway POST /v1/history, mỗi hội
 // thoại một (hoặc vài) request. Chủ tài khoản phải bấm xác nhận trong app Zalo. Trạng thái và log không có nội dung tin.
+import fs from "node:fs";
+
+import { writePrivateJson } from "./common.mjs";
 import { callText, describeContent, FORWARDED_LABEL } from "./content.mjs";
 import { resolveGroupAvatarParts, videoText } from "./gateway.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const HISTORY_MAX_DAYS = 90;
 export const HISTORY_DEFAULT_DAYS = 14;
+/** Thời gian chờ người dùng bấm "Đồng bộ ngay" trên điện thoại (confirmTimeout mặc định của syncMessages). */
+export const HISTORY_CONFIRM_TIMEOUT_MS = 120_000;
+/** Kết quả lần nhập gần nhất, trong thư mục tài khoản: còn sau khi bot khởi động lại. */
+export const HISTORY_IMPORT_FILE = "history-import.json";
 /** Số tin tối đa mỗi request /v1/history (một hội thoại dài thành nhiều request, cũ trước). */
 export const HISTORY_CHUNK = 300;
 /** Gateway tải tệp theo URL ngay trong request nên cho lâu hơn /v1/inbound (30 giây). */
@@ -365,13 +372,45 @@ export async function postHistory(
     }
 }
 
-/** Một lần nhập lịch sử cho một tài khoản (chỉ trong RAM, như SyncProbe). */
+/**
+ * Lần nhập lịch sử của một tài khoản. Đang chạy chỉ ở RAM; kết quả cuối (done / error) ghi vào `file` (nếu có) để
+ * giao diện vẫn hiện "Lần cuối" sau khi bot khởi động lại.
+ */
 export class HistoryImport {
-    constructor() {
+    constructor({ file = "" } = {}) {
+        this.file = file;
         this.status = "idle"; // idle | waiting_phone | syncing | sending | done | error
         this.progress = null;
         this.summary = null;
         this.error = null;
+        this.startedAt = null;
+        this.finishedAt = null;
+        this.#load();
+    }
+
+    #load() {
+        if (!this.file) return;
+        try {
+            const saved = JSON.parse(fs.readFileSync(this.file, "utf-8"));
+            if (saved?.status !== "done" && saved?.status !== "error") return;
+            this.status = saved.status;
+            this.summary = saved.summary && typeof saved.summary === "object" ? saved.summary : null;
+            this.error = typeof saved.error === "string" ? saved.error : null;
+            this.startedAt = Number(saved.started_at) || null;
+            this.finishedAt = Number(saved.finished_at) || null;
+        } catch {
+            // Chưa nhập lần nào (hay file hỏng): như mới.
+        }
+    }
+
+    #save() {
+        if (!this.file) return;
+        try {
+            const { status, summary, error, started_at, finished_at } = this.toJSON();
+            writePrivateJson(this.file, { status, summary, error, started_at, finished_at });
+        } catch {
+            // Không ghi được (thư mục tài khoản vừa gỡ): chỉ mất "Lần cuối" sau khi khởi động lại.
+        }
     }
 
     get busy() {
@@ -379,7 +418,15 @@ export class HistoryImport {
     }
 
     toJSON() {
-        return { status: this.status, progress: this.progress, summary: this.summary, error: this.error };
+        return {
+            status: this.status,
+            progress: this.progress,
+            summary: this.summary,
+            error: this.error,
+            started_at: this.startedAt,
+            finished_at: this.finishedAt,
+            confirm_timeout_ms: HISTORY_CONFIRM_TIMEOUT_MS,
+        };
     }
 
     /**
@@ -393,6 +440,8 @@ export class HistoryImport {
         this.status = "waiting_phone";
         this.progress = null;
         this.error = null;
+        this.startedAt = startedAt;
+        this.finishedAt = null;
         const summary = (this.summary = {
             from: new Date(from).toISOString(),
             days: span,
@@ -413,6 +462,7 @@ export class HistoryImport {
             try {
                 const result = await api.syncMessages({
                     from,
+                    confirmTimeout: HISTORY_CONFIRM_TIMEOUT_MS,
                     onProgress: (p) => {
                         if (p.type !== "device_status") this.status = "syncing";
                         this.progress = p;
@@ -484,6 +534,8 @@ export class HistoryImport {
                 }
                 summary.ms = Date.now() - startedAt;
                 this.status = "done";
+                this.finishedAt = Date.now();
+                this.#save();
                 log(
                     `Nhập lịch sử xong: ${summary.threads_sent}/${summary.threads_total} hội thoại, ${summary.messages_sent} tin ` +
                         `(gateway nhận ${summary.imported}, bỏ ${summary.skipped}), ${summary.errors.length} lỗi.`,
@@ -492,6 +544,8 @@ export class HistoryImport {
                 summary.ms = Date.now() - startedAt;
                 this.error = String(error?.message || error).slice(0, 300);
                 this.status = "error";
+                this.finishedAt = Date.now();
+                this.#save();
                 log(`Nhập lịch sử lỗi: ${this.error}`);
             }
         })();

@@ -34,11 +34,39 @@ export function rememberOwner(dir, uid) {
     if (/^\d+$/.test(id) && !readOwner(dir)) writePrivateJson(path.join(dir, OWNER_FILE), { uid: id });
 }
 
+/**
+ * Chủ tài khoản đã gắn: {uid, name, avatar} (tên, ảnh lưu lúc chạy gần nhất), null nếu chưa gắn. Màn quét QR lại
+ * hiện tên, ảnh này để người dùng quét đúng Zalo, kể cả khi phiên đã hết và bot không còn hồ sơ trong RAM.
+ */
+export function readOwnerInfo(dir) {
+    const uid = readOwner(dir);
+    if (!uid) return null;
+    let saved = {};
+    try {
+        saved = JSON.parse(fs.readFileSync(path.join(dir, OWNER_FILE), "utf-8")) || {};
+    } catch {
+        // readOwner vừa đọc được: file đổi giữa chừng thì chỉ còn uid.
+    }
+    const text = (v) => (typeof v === "string" ? v.slice(0, 300) : "");
+    return { uid, name: text(saved.name), avatar: text(saved.avatar) };
+}
+
+/** Lưu tên, ảnh của chủ tài khoản (chỉ khi đúng uid đã gắn, và có đổi). */
+export function rememberOwnerProfile(dir, uid, profile = {}) {
+    const owner = readOwnerInfo(dir);
+    if (!owner || owner.uid !== String(uid || "")) return;
+    const name = String(profile.displayName || profile.name || "").slice(0, 300) || owner.name;
+    const avatar = String(profile.avatar || "").slice(0, 300) || owner.avatar;
+    if (name === owner.name && avatar === owner.avatar) return;
+    writePrivateJson(path.join(dir, OWNER_FILE), { uid: owner.uid, name, avatar });
+}
+
 /** Lời báo khi quét QR bằng tài khoản Zalo khác tài khoản đã gắn; "" nếu đúng tài khoản hoặc chưa gắn. */
 export function wrongOwnerMessage(dir, uid, ownerName = "") {
     const owner = readOwner(dir);
     if (!owner || owner === String(uid)) return "";
-    const who = ownerName ? `«${ownerName}» (uid ${owner})` : `uid ${owner}`;
+    const name = ownerName || readOwnerInfo(dir)?.name || "";
+    const who = name ? `«${name}» (uid ${owner})` : `uid ${owner}`;
     return (
         `Kênh này gắn với tài khoản Zalo ${who}, vừa quét bằng tài khoản khác (uid ${uid}). ` +
         "Hãy quét bằng đúng tài khoản đó. Muốn đổi tài khoản thì gỡ kênh rồi thêm lại."

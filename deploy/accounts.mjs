@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { LoginQRCallbackEventType } from "../dist/apis/loginQR.js";
 import { Zalo } from "../dist/index.js";
-import { HISTORY_DEFAULT_DAYS, HISTORY_MAX_DAYS, HistoryImport } from "./historyimport.mjs";
+import { HISTORY_DEFAULT_DAYS, HISTORY_IMPORT_FILE, HISTORY_MAX_DAYS, HistoryImport } from "./historyimport.mjs";
 import { SyncProbe } from "./syncprobe.mjs";
 import {
     ACCOUNTS_DIR,
@@ -20,6 +20,8 @@ import {
 } from "./common.mjs";
 
 const MAX_QR = Number(process.env.MAX_QR || 5); // mỗi mã QR sống ~100 giây
+/** Mã QR của zca-js hết hạn sau 100 giây (loginQR: qrTimeout) rồi bot tự tạo mã mới. */
+export const QR_LIFETIME_MS = 100_000;
 const SESSION_KEEP_MS = 10 * 60 * 1000; // giữ kết quả để giao diện kịp đọc
 
 export const SESSION_EXPIRED_MESSAGE = "Phiên Zalo đã hết hạn hoặc bị đăng xuất: cần đăng nhập lại.";
@@ -59,6 +61,10 @@ export class LoginSession {
         this.account = account;
         this.status = "pending"; // pending | qr | scanned | confirming | success | error
         this.message = "Đang tạo mã QR...";
+        /** Vì sao lỗi, để giao diện chỉ cách xử lý: qr_exhausted | wrong_owner | failed. */
+        this.code = null;
+        /** Giờ (ms) mã QR đang hiện hết hạn: giao diện đếm ngược. */
+        this.qrExpiresAt = null;
         this.image = null; // PNG base64
         this.version = 0;
         this.qrCount = 0;
@@ -70,9 +76,10 @@ export class LoginSession {
         return this.status === "success" || this.status === "error";
     }
 
-    set(status, message) {
+    set(status, message, code = null) {
         this.status = status;
         this.message = message;
+        this.code = status === "error" ? code || "failed" : null;
         this.updatedAt = Date.now();
     }
 
@@ -84,12 +91,13 @@ export class LoginSession {
                 this.image = event.data.image;
                 this.version++;
                 this.abort = () => event.actions.abort();
+                this.qrExpiresAt = Date.now() + QR_LIFETIME_MS;
                 this.set("qr", `Mở app Zalo, quét mã QR (lần ${this.qrCount}/${MAX_QR}).`);
                 break;
             case LoginQRCallbackEventType.QRCodeExpired:
             case LoginQRCallbackEventType.QRCodeDeclined:
                 if (this.qrCount >= MAX_QR) {
-                    this.set("error", "Hết số lần tạo mã QR. Bấm đăng nhập lại để thử tiếp.");
+                    this.set("error", "Mã QR đã hết hạn. Bấm Thử lại để lấy mã mới.", "qr_exhausted");
                     event.actions.abort();
                 } else {
                     event.actions.retry();
@@ -110,6 +118,10 @@ export class LoginSession {
             message: this.message,
             version: this.version,
             qr: this.image && !this.done ? `data:image/png;base64,${this.image}` : null,
+            code: this.code,
+            qr_count: this.qrCount,
+            max_qr: MAX_QR,
+            qr_expires_at: this.status === "qr" ? this.qrExpiresAt : null,
         };
     }
 }
@@ -136,7 +148,8 @@ export function accountRoutes(
     /** Nhập lịch sử vào omi của từng tài khoản (historyimport.mjs). */
     const imports = new Map();
     const importFor = (name) => {
-        if (!imports.has(name)) imports.set(name, new HistoryImport());
+        if (!imports.has(name))
+            imports.set(name, new HistoryImport({ file: path.join(accountsDir, name, HISTORY_IMPORT_FILE) }));
         return imports.get(name);
     };
 
@@ -170,7 +183,7 @@ export function accountRoutes(
                 const ownerName = manager.list().find((a) => a.name === name)?.profile?.displayName || "";
                 const wrong = wrongOwnerMessage(dir, uid, ownerName);
                 if (wrong) {
-                    session.set("error", wrong);
+                    session.set("error", wrong, "wrong_owner");
                     log(name, "accounts", `Từ chối đăng nhập QR bằng tài khoản Zalo khác (uid ${uid}).`);
                     return;
                 }
@@ -209,6 +222,8 @@ export function accountRoutes(
             }
         }
         sessions.delete(name);
+        imports.delete(name);
+        probes.delete(name);
         await manager.stop(name);
         // Phần dọn của tài khoản vừa dừng (ghi catchup.json) chạy ở lượt sau: đợi nó rồi mới xoá.
         await new Promise((resolve) => setImmediate(resolve));
