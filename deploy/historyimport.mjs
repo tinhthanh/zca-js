@@ -2,7 +2,7 @@
 // phiên thứ hai sẽ đá phiên của bot, D37), đổi từng tin sang dạng chung rồi gửi gateway POST /v1/history, mỗi hội
 // thoại một (hoặc vài) request. Chủ tài khoản phải bấm xác nhận trong app Zalo. Trạng thái và log không có nội dung tin.
 import { callText, describeContent, FORWARDED_LABEL } from "./content.mjs";
-import { groupAvatarParts, videoText } from "./gateway.mjs";
+import { resolveGroupAvatarParts, videoText } from "./gateway.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const HISTORY_MAX_DAYS = 90;
@@ -300,7 +300,7 @@ export async function resolveProfiles(api, userIds, groupIds = [], ownId = "") {
                 const info = map[id];
                 if (!info) continue;
                 const profile = { name: info.name || "", avatar: info.fullAvt || info.avt || "" };
-                const parts = groupAvatarParts(info, ownId);
+                const parts = await resolveGroupAvatarParts(api, info, ownId, (uid) => out.get(`u:${uid}`)?.avatar);
                 if (parts.length) profile.parts = parts;
                 out.set(`g:${id}`, profile);
             }
