@@ -241,6 +241,21 @@ async function threadFields(account, api, message, isGroup) {
     };
 }
 
+/**
+ * Tên, ảnh của hội thoại cho tin chủ tài khoản tự gửi (từ điện thoại): gateway tạo hội thoại khi chủ tài khoản
+ * nhắn trước cho người chưa có trong hộp thư. Tin tự gửi có uidFrom / dName là chính chủ tài khoản, nên 1-1 tra
+ * người nhận theo threadId; nhóm như tin khách.
+ */
+async function ownerThreadFields(account, api, message, isGroup) {
+    const target = isGroup ? message : { ...message, data: { ...message.data, uidFrom: message.threadId, dName: "" } };
+    const profile = await threadProfile(account, api, target, isGroup);
+    return {
+        thread_name: profile.name,
+        thread_avatar: profile.avatar,
+        ...(isGroup && profile.parts?.length ? { thread_avatar_parts: profile.parts } : {}),
+    };
+}
+
 /** Số ảnh thành viên tối đa để ghép ảnh nhóm (lưới 2x2 như app Zalo). */
 export const GROUP_AVATAR_PARTS = 4;
 
@@ -608,7 +623,10 @@ export async function forwardMessage(account, api, message) {
                 text,
                 message.data?.msgId,
                 attachments,
-                quote ? { quote, quote_id: quoteId(message) } : {},
+                {
+                    ...(quote ? { quote, quote_id: quoteId(message) } : {}),
+                    ...(await ownerThreadFields(account, api, message, isGroup)),
+                },
             );
         }
         return;

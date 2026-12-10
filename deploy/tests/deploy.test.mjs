@@ -2770,6 +2770,45 @@ test("forwardMessage: nhóm chưa có ảnh gửi thread_avatar_parts, nhóm có
     );
 });
 
+test("forwardMessage: tin chủ tài khoản tự gửi kèm tên, ảnh người nhận (1-1) hay của nhóm, không lấy tên chủ tài khoản", async () => {
+    const posted = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).endsWith("/v1/event")) posted.push(JSON.parse(init.body));
+        return { ok: true };
+    };
+    const api = {
+        getOwnId: () => "111",
+        getUserInfo: async (id) => ({
+            changed_profiles: { [id]: { displayName: `Khách ${id}`, avatar: `https://av/${id}` } },
+        }),
+        getGroupInfo: async (id) => ({
+            gridInfoMap: { [id]: { name: `Nhóm ${id}`, avt: "https://g", currentMems: [] } },
+        }),
+    };
+    const own = (type, threadId, msgId) => ({
+        type,
+        threadId,
+        isSelf: true,
+        data: { msgId, uidFrom: "0", dName: "Chủ tài khoản thật", msgType: "webchat", content: "chào bạn" },
+    });
+    try {
+        await forwardMessage("owner-thread-test", api, own(ThreadType.User, "777", "991"));
+        await forwardMessage("owner-thread-test", api, own(ThreadType.Group, "g7", "992"));
+    } finally {
+        globalThis.fetch = realFetch;
+    }
+    assert.equal(posted.length, 2);
+    assert.equal(posted[0].kind, "owner_message");
+    assert.equal(posted[0].thread_name, "Khách 777");
+    assert.equal(posted[0].thread_avatar, "https://av/777");
+    assert.equal(posted[0].is_group, false);
+    assert.equal(posted[1].thread_name, "Nhóm g7");
+    assert.equal(posted[1].thread_avatar, "https://g");
+    assert.equal(posted[1].is_group, true);
+    forgetAccount("owner-thread-test", path.join(os.tmpdir(), "own-recent.json"), path.join(os.tmpdir(), "own-q.json"));
+});
+
 test("postHistory: Bearer token, thử lại mạng lỗi / 5xx, không thử lại 4xx, 404 là gateway cũ", async () => {
     const replies = (list) => {
         const seen = [];
