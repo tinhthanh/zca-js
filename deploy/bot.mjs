@@ -22,7 +22,9 @@ import {
     log,
     onlyAccount,
     readCredentials,
+    readOwnerInfo,
     rememberOwner,
+    rememberOwnerProfile,
 } from "./common.mjs";
 import {
     forwardFriendEvent,
@@ -132,6 +134,8 @@ async function runAccount(name, dir, ctl) {
         unregisterAccount(name);
         return;
     }
+    // Tên, ảnh của chủ tài khoản còn lại sau khi hết phiên: màn quét QR lại nhắc quét đúng Zalo này.
+    rememberOwnerProfile(dir, api.getOwnId(), profile);
     accountProfiles[name] = {
         uid: api.getOwnId(),
         displayName: profile.displayName || "",
@@ -328,6 +332,7 @@ const manager = {
             name,
             state: accountStates[name] || "stopped",
             profile: accountProfiles[name] || null,
+            owner: readOwnerInfo(path.join(ACCOUNTS_DIR, name)),
             error: accountErrors[name] || null,
             history: historyOf(name).list(),
         }));
