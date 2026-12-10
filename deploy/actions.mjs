@@ -153,8 +153,18 @@ export async function listUserReminders(api, payload) {
             .sort((a, b) => a.start_time - b.start_time);
         return { status: 200, body: { reminders } };
     } catch (error) {
+        // Khách chưa có nhắc hẹn nào: Zalo trả error_code -1 kèm dữ liệu null (đo 10/12/2026: 11/14 hội thoại),
+        // không phải lỗi. Trả danh sách rỗng, kẻo khung Zalo hiện lỗi "null" và log báo 502.
+        if (noReminders(error)) return { status: 200, body: { reminders: [] } };
         return zaloFailure(error);
     }
+}
+
+/** Lỗi -1 "null" của board/oneone/list nghĩa là chưa có nhắc hẹn nào. */
+export function noReminders(error) {
+    if (!(error instanceof ZaloApiError) || Number(error.code) !== -1) return false;
+    const message = String(error.message ?? "").trim();
+    return message === "" || message === "null";
 }
 
 /**
