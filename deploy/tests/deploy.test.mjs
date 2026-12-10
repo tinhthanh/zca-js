@@ -3040,3 +3040,28 @@ test("ảnh nhóm khi currentMems rỗng: uid lấy từ memVerList, ảnh tra b
         [],
     );
 });
+
+test('listUserReminders: Zalo trả -1 "null" khi khách chưa có nhắc hẹn: danh sách rỗng, không phải lỗi', async () => {
+    const empty = {
+        getListReminder: async () => {
+            throw new ZaloApiError("null", -1);
+        },
+    };
+    assert.deepEqual(await listUserReminders(empty, { thread_id: "111222333" }), {
+        status: 200,
+        body: { reminders: [] },
+    });
+    // Lỗi -1 có nội dung khác, hay mã khác: vẫn là lỗi.
+    const other = {
+        getListReminder: async () => {
+            throw new ZaloApiError("Tham số không hợp lệ", -1);
+        },
+    };
+    assert.equal((await listUserReminders(other, { thread_id: "111222333" })).status, 502);
+    const denied = {
+        getListReminder: async () => {
+            throw new ZaloApiError("null", 114);
+        },
+    };
+    assert.equal((await listUserReminders(denied, { thread_id: "111222333" })).status, 502);
+});
