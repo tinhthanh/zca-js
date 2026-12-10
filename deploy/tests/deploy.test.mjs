@@ -116,6 +116,8 @@ import {
     FRIENDS_CACHE_MS,
     forwardMessage,
     groupAvatarParts,
+    groupMemberIds,
+    resolveGroupAvatarParts,
 } from "../gateway.mjs";
 import {
     directoryConfig,
@@ -2988,4 +2990,53 @@ test("convertThread: tin nhóm gửi kèm ảnh thành viên, tin 1-1 và tin c�
     assert.equal(group[1].sender_avatar, undefined);
     const user = convertThread({ threadId: "222", type: 0, messages }, opts).messages;
     assert.equal(user[0].sender_avatar, undefined);
+});
+
+test("ảnh nhóm khi currentMems rỗng: uid lấy từ memVerList, ảnh tra bằng getUserInfo", async () => {
+    // Đo trên tài khoản thật 10/12/2026: getGroupInfo trả currentMems/memberIds rỗng, chỉ memVerList "<uid>_<ver>".
+    const info = {
+        avt: "",
+        fullAvt: "",
+        currentMems: [],
+        memberIds: [],
+        memVerList: ["111_3", "222_1", "333_0", "444_2", "555_1"],
+    };
+    assert.deepEqual(groupMemberIds(info, "111"), ["222", "333", "444", "555"]);
+    assert.deepEqual(groupMemberIds({ ...info, avt: "https://g" }, "111"), []);
+    const asked = [];
+    const api = {
+        getUserInfo: async (ids) => {
+            asked.push(...ids);
+            return {
+                changed_profiles: {
+                    "333_0": { avatar: "https://a/333" },
+                    444: { avatar: "https://a/444" },
+                    555: { avatar: "http://insecure" },
+                },
+            };
+        },
+    };
+    const parts = await resolveGroupAvatarParts(api, info, "111", (uid) => (uid === "222" ? "https://a/222" : ""));
+    assert.deepEqual(parts, ["https://a/222", "https://a/333", "https://a/444"]);
+    assert.deepEqual(asked, ["333", "444", "555"]); // 222 đã biết: không hỏi lại
+    // currentMems có ảnh thì dùng luôn, không gọi getUserInfo.
+    const direct = await resolveGroupAvatarParts(
+        { getUserInfo: async () => assert.fail("không cần tra") },
+        { ...info, currentMems: [{ id: "222", avatar: "https://m/222" }] },
+        "111",
+    );
+    assert.deepEqual(direct, ["https://m/222"]);
+    // Lỗi tra cứu: [] (nhóm giữ chữ cái).
+    assert.deepEqual(
+        await resolveGroupAvatarParts(
+            {
+                getUserInfo: async () => {
+                    throw new Error("x");
+                },
+            },
+            info,
+            "111",
+        ),
+        [],
+    );
 });

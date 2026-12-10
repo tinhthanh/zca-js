@@ -264,6 +264,52 @@ export function groupAvatarParts(info, ownId = "") {
     return parts;
 }
 
+/**
+ * Thành viên để ghép ảnh khi `currentMems` rỗng: getGroupInfo thường chỉ trả `memVerList` ("<uid>_<phiên bản>"),
+ * đo trên tài khoản thật 10/12/2026 (8/8 nhóm). Tối đa 4 uid, bỏ chính tài khoản. Nhóm có ảnh riêng thì [].
+ */
+export function groupMemberIds(info, ownId = "") {
+    if (!info || info.fullAvt || info.avt) return [];
+    const own = String(ownId || "");
+    const ids = [];
+    for (const v of info.memVerList || []) {
+        const id = String(v).split("_")[0];
+        if (id && id !== own && !ids.includes(id)) ids.push(id);
+        if (ids.length >= GROUP_AVATAR_PARTS) break;
+    }
+    return ids;
+}
+
+/**
+ * Ảnh để ghép cho nhóm không có ảnh riêng: `currentMems` nếu có, không thì ảnh của các uid trong `memVerList`
+ * (getUserInfo; `known(uid)` cho ảnh đã tra sẵn). Lỗi tra cứu thì [] (không chặn tin).
+ */
+export async function resolveGroupAvatarParts(api, info, ownId = "", known = () => "") {
+    const direct = groupAvatarParts(info, ownId);
+    if (direct.length) return direct;
+    const ids = groupMemberIds(info, ownId);
+    if (!ids.length) return [];
+    const avatars = new Map(ids.map((id) => [id, known(id) || ""]));
+    const missing = ids.filter((id) => !avatars.get(id));
+    if (missing.length) {
+        try {
+            const changed = (await api.getUserInfo(missing))?.changed_profiles || {};
+            for (const id of missing) {
+                const user = changed[id] || changed[`${id}_0`];
+                if (user?.avatar) avatars.set(id, user.avatar);
+            }
+        } catch {
+            // Không tra được: nhóm giữ chữ cái như trước.
+        }
+    }
+    const parts = [];
+    for (const id of ids) {
+        const url = avatars.get(id);
+        if (/^https:\/\//.test(url || "") && !parts.includes(url)) parts.push(url);
+    }
+    return parts;
+}
+
 /** Tên và avatar của hội thoại: nhóm thì của nhóm, 1-1 thì của người gửi. Lỗi tra cứu không chặn tin. */
 async function threadProfile(account, api, message, isGroup) {
     const id = isGroup ? message.threadId : message.data?.uidFrom;
@@ -277,7 +323,7 @@ async function threadProfile(account, api, message, isGroup) {
         if (isGroup) {
             const info = (await api.getGroupInfo(id))?.gridInfoMap?.[id];
             found = { name: info?.name || "", avatar: info?.fullAvt || info?.avt || "" };
-            const parts = groupAvatarParts(info, api.getOwnId?.());
+            const parts = await resolveGroupAvatarParts(api, info, api.getOwnId?.());
             if (parts.length) found.parts = parts;
             if (info?.setting) groupSettings.set(`${account}:${id}`, info.setting);
         } else {
