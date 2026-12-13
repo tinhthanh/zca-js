@@ -31,7 +31,9 @@ import {
     urgencyLabel,
     forwardedLabel,
     tooLargeText,
+    zinstantCard,
 } from "./content.mjs";
+import { richCardText } from "./cards.mjs";
 import { handleCallSignal } from "./call.mjs";
 import {
     answerFriendRequest,
@@ -477,7 +479,8 @@ function joinText(...parts) {
 }
 
 async function collect(account, api, message) {
-    let text = await pollText(account, api, message, describeContent(message));
+    const card = zinstantCard(message);
+    let text = card ? await richCardText(card) : await pollText(account, api, message, describeContent(message));
     const attachments = [];
     try {
         const file = (await downloadAttachment(message)) || (await downloadSticker(api, message));
