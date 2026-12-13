@@ -3,6 +3,7 @@
 // group.poll, chat.sticker, quote, reaction, undo, group_event, friend_event.
 
 import { FriendEventType } from "../dist/index.js";
+import { cardText } from "./cards.mjs";
 
 const REACTION_EMOJI = {
     "/-heart": "❤️",
@@ -115,6 +116,19 @@ export function styledText(message) {
     return c.title;
 }
 
+/** Thẻ "zinstant" của tin chat.webcontent: {action, label, url}; null với tin khác. */
+export function zinstantCard(message) {
+    const data = message.data || {};
+    if (data.msgType !== "chat.webcontent") return null;
+    const c = data.content && typeof data.content === "object" ? data.content : {};
+    const params = parseJson(c.params) || {};
+    return {
+        action: c.action || "",
+        label: params.customMsg?.msg?.vi || params.customMsg?.msg?.en || c.title || "",
+        url: params.pcItem?.data_url || params.item?.data_url || "",
+    };
+}
+
 export function describeContent(message) {
     const data = message.data || {};
     const content = data.content;
@@ -164,13 +178,9 @@ export function describeContent(message) {
             return joinLines(`✅ Việc cần làm: ${c.title || params.content || ""}`, c.description);
         case "chat.sticker":
             return MEDIA_LABELS["chat.sticker"];
-        case "chat.webcontent": {
-            // Thẻ "zinstant" (tài khoản ngân hàng...): chỉ có nhãn và link tới thẻ đã render.
-            const label = params.customMsg?.msg?.vi || params.customMsg?.msg?.en || c.title || "Thẻ";
-            const icon = c.action === "zinstant.bankcard" ? "💳" : "🧩";
-            const url = params.pcItem?.data_url || params.item?.data_url;
-            return joinLines(`${icon} ${label.replace(/^\[(.*)\]$/, "$1")}`, url && `Xem thẻ: ${url}`);
-        }
+        case "chat.webcontent":
+            // Thẻ "zinstant" (tài khoản ngân hàng, nhắc hẹn...): chỉ có nhãn và link tới thẻ đã render (cards.mjs).
+            return cardText(zinstantCard(message));
         case "chat.ecard":
             // Thẻ hệ thống (nhắc hẹn, ...): href chỉ là ảnh nền của thẻ.
             return joinLines(`🎴 ${c.title || "Thẻ"}`, c.description);

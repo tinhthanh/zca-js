@@ -4,7 +4,8 @@
 import fs from "node:fs";
 
 import { writePrivateJson } from "./common.mjs";
-import { callText, describeContent, FORWARDED_LABEL } from "./content.mjs";
+import { callText, describeContent, FORWARDED_LABEL, zinstantCard } from "./content.mjs";
+import { cardText, richCardText } from "./cards.mjs";
 import { resolveGroupAvatarParts, videoText } from "./gateway.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -190,10 +191,10 @@ export function convertContent(m) {
             return { skip: "system" };
         case 24: {
             // Như thẻ zinstant của tin trực tiếp; không có nhãn thì "💳 Thẻ ngân hàng" thay cho "Thẻ" chung chung.
-            const text = describeContent(
-                liveCard("chat.webcontent", { ...a, action: a.action || "zinstant.bankcard" }),
-            );
-            return { kind: "other", text: text.replace(/^💳 Thẻ(\n|$)/, "💳 Thẻ ngân hàng$1"), files: [] };
+            // `card`: chi tiết (ngân hàng, số tài khoản, tiêu đề và giờ nhắc hẹn) điền sau, khi tải được thẻ (fillCards).
+            const card = zinstantCard(liveCard("chat.webcontent", { ...a, action: a.action || "zinstant.bankcard" }));
+            const text = cardText(card).replace(/^💳 Thẻ(\n|$)/, "💳 Thẻ ngân hàng$1");
+            return card.url ? { kind: "other", text, files: [], card } : { kind: "other", text, files: [] };
         }
         case 20:
             return { kind: "other", text: plainText(m) || caption || "📊 Bình chọn / nhắc hẹn", files: [] };
@@ -257,6 +258,7 @@ export function convertThread(conversation, { ownId, nameOf = () => "", avatarOf
             text: joinLines(forwarded, converted.text),
             files: converted.files,
         };
+        if (converted.card) Object.defineProperty(out, "card", { value: { ...converted.card, forwarded }, enumerable: false });
         // Nhóm: ảnh của người gửi (thành viên), gateway nhớ như tin trực tiếp (sender_avatar của /v1/inbound).
         const avatar = isGroup && !out.from_me && uid ? avatarOf(uid) : "";
         if (avatar) out.sender_avatar = avatar;
@@ -272,6 +274,18 @@ export function convertThread(conversation, { ownId, nameOf = () => "", avatarOf
         messages.push(out);
     }
     return { messages, skipped };
+}
+
+/**
+ * Điền chi tiết thẻ zinstant (tải thẻ đã render của Zalo) cho các tin của một hội thoại; tin không tải được giữ chữ cũ.
+ * Tuần tự: một hội thoại hiếm khi có quá vài thẻ.
+ */
+export async function fillCards(messages, opts = {}) {
+    for (const m of messages) {
+        if (!m.card) continue;
+        m.text = joinLines(m.card.forwarded, await richCardText(m.card, opts));
+    }
+    return messages;
 }
 
 /** Chia mảng thành các phần tối đa `size` phần tử, giữ thứ tự. */
@@ -495,6 +509,7 @@ export class HistoryImport {
                     const threadId = String(t.threadId);
                     const isGroup = Number(t.type) === GROUP;
                     const converted = convertThread(t, { ownId, nameOf, avatarOf, isGroup });
+                    await fillCards(converted.messages);
                     for (const [kind, n] of Object.entries(converted.skipped))
                         summary.skipped_by_kind[kind] = (summary.skipped_by_kind[kind] || 0) + n;
                     const profile = profiles.get(`${isGroup ? "g" : "u"}:${threadId}`) || {};

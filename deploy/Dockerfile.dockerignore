@@ -15,6 +15,7 @@ deploy
 !deploy/bot.mjs
 !deploy/gateway.mjs
 !deploy/content.mjs
+!deploy/cards.mjs
 !deploy/catchup.mjs
 !deploy/accounts.mjs
 !deploy/watchdog.mjs
